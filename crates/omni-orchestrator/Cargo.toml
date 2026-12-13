@@ -1,0 +1,19 @@
+[package]
+name = "omni-orchestrator"
+description = "Session lifecycle: starts agents, persists their events, fans them out to subscribers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+omni-core.workspace = true
+omni-store.workspace = true
+omni-adapters.workspace = true
+tokio.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "omni-pty"
+description = "Raw pseudo-terminal sessions: run any CLI unmanaged in a terminal pane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+portable-pty.workspace = true
+thiserror.workspace = true

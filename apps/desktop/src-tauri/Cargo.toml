@@ -1,0 +1,32 @@
+[package]
+name = "omni-desktop"
+description = "Omni-Code desktop app (Tauri shell)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# Distinct lib name avoids a bin/lib name clash on Windows (cargo#8519).
+name = "omni_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+omni-core.workspace = true
+omni-store.workspace = true
+omni-adapters.workspace = true
+omni-orchestrator.workspace = true
+omni-agentloop.workspace = true
+omni-pty.workspace = true
+keyring.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

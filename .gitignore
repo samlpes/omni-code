@@ -1,0 +1,7 @@
+/target/
+node_modules/
+dist/
+# Omni-Code's own per-project data (worktrees, memory) when dogfooding on this repo
+.omni/
+*.log
+.DS_Store

@@ -4,9 +4,9 @@
 
 Omni-Code is a cross-platform desktop workbench for running Claude Code, Codex, Gemini, Kimi, and OpenAI-compatible API providers (DeepSeek, OpenRouter, Ollama, and others) behind one Rust engine. The user chooses the subscription or model for each task.
 
-Milestones M0 (scaffold) and M1 (Claude Code streaming chat) are implemented. The UI supports projects, tasks, multiple sessions per task, provider detection, live Claude chat, queued follow-ups, interruption, stopping/resuming conversations, tool-call rendering, and token/cost display. Worktree tasks run in dedicated per-task Git worktrees and have a read-only Changes review tab; merge/discard and automatic recovery remain M3 work.
+Milestones M0 (scaffold) and M1 (Claude Code streaming chat) are implemented. The UI supports projects, tasks, multiple sessions per task, provider detection, live Claude chat, queued follow-ups, interruption, stopping/resuming conversations, tool-call rendering, and token/cost display. Worktree tasks run in dedicated per-task Git worktrees and have a Changes review tab with clean-only merge; discard, conflict resolution, and automatic recovery remain M3 work.
 
-M2 provider support is integrated across the desktop shell and React frontend: Claude, Codex, shared ACP (Gemini/Kimi), configured OpenAI-compatible API adapters, endpoint/keyring settings, and unmanaged PTY terminals are available. Unified policy UI, worktree merge/discard, routing, memory, and advanced orchestration remain roadmap work.
+M2 provider support is integrated across the desktop shell and React frontend: Claude, Codex, shared ACP (Gemini/Kimi), configured OpenAI-compatible API adapters, endpoint/keyring settings, and unmanaged PTY terminals are available. Unified policy UI, worktree discard/conflict resolution, routing, memory, and advanced orchestration remain roadmap work.
 
 The stack is Rust 2024 with Tokio, Tauri v2, React 19, TypeScript, and Vite. SQLite is embedded through `rusqlite` (bundled SQLite), and serde defines the IPC/persistence formats.
 
@@ -20,7 +20,7 @@ crates/omni-store/                 SQLite store and forward-only migrations
 crates/omni-adapters/              AgentAdapter contract and CLI protocol adapters
 crates/omni-agentloop/             OpenAI-compatible API loop and built-in tools
 crates/omni-pty/                   Raw unmanaged pseudo-terminal sessions
-crates/omni-workspace/             Per-task Git worktree creation and safe reuse
+crates/omni-workspace/             Per-task Git worktree creation, review, and safe merge
 crates/omni-orchestrator/          Session lifecycle, persistence, and event broadcast
 apps/desktop/
   package.json / package-lock.json Frontend scripts and locked npm dependencies
@@ -101,10 +101,11 @@ The Cargo workspace uses resolver 3 and includes `crates/*` plus `apps/desktop/s
 
 ### `omni-workspace`
 
-- `Workspace::prepare` creates `<repo>/.omni/worktrees/<task-id>` from committed `HEAD` on branch `omni/<task-id>` using the Git CLI. A newly created worktree returns its base commit for one-time persistence on `Task`; existing base values are never overwritten.
-- Preparation and review share an async mutex. Symlinked/non-directory paths are rejected; unrelated or stale worktrees produce errors rather than destructive repair.
+- `Workspace::prepare` creates `<repo>/.omni/worktrees/<task-id>` from committed `HEAD` on branch `omni/<task-id>` using the Git CLI. A newly created worktree returns its base commit and original target branch for one-time persistence on `Task`; existing values are never overwritten. New worktrees require a branch, not detached HEAD.
+- Preparation, review, and merge share an async mutex. Symlinked/non-directory paths are rejected; unrelated or stale worktrees produce errors rather than destructive repair.
 - `Workspace::review` compares the recorded base with committed, staged, unstaged, and non-ignored untracked files. Git output is capped at 1 MiB while reading, external diff/textconv helpers are disabled, and truncation is explicit. Legacy worktrees without a base cannot be reviewed safely.
-- Never use force, reset, prune, or automatic deletion here. Existing task edits and branches are preserved. Real temporary-Git-repository tests cover creation, concurrent/idempotent reuse, local-edit preservation, complete reviews, invalid paths/bases, and output limits.
+- `Workspace::merge` requires clean source and target checkouts, the original target branch, valid base ancestry, no existing merge, and no live managed task sessions (checked by the desktop command). It uses `--no-ff --no-edit`, treats already merged as a no-op, and aborts a conflicted merge it created. It never auto-commits, stashes, pushes, or deletes the task worktree/branch.
+- Never use force, reset, prune, or automatic deletion here. Existing task edits and branches are preserved. Real temporary-Git-repository tests cover creation, concurrent/idempotent reuse, local-edit preservation, complete reviews, clean/dirty merges, wrong branches, ancestry, conflict abort, and output limits.
 
 ### `omni-orchestrator`
 
@@ -118,7 +119,7 @@ The Cargo workspace uses resolver 3 and includes `crates/*` plus `apps/desktop/s
 ### `omni-store`
 
 - Migrations are SQL strings in `src/migrations.rs`, tracked with `PRAGMA user_version` and applied transactionally. Append migrations; never edit a shipped migration.
-- Schema 1 creates `projects`, `tasks`, `sessions`, and `events`; schema 2 adds JSON-encoded session launch options; schema 3 adds OpenAI-compatible endpoint metadata (never API keys); schema 4 adds nullable task worktree base commits.
+- Schema 1 creates `projects`, `tasks`, `sessions`, and `events`; schema 2 adds JSON-encoded session launch options; schema 3 adds OpenAI-compatible endpoint metadata (never API keys); schema 4 adds nullable task worktree base commits; schema 5 adds nullable original target branches.
 - `append_event` returns a zero-based per-session sequence number and asserts that deltas are not persisted. `list_events` returns `(seq, event)` pairs.
 - Timestamps are UTC RFC 3339 strings with microsecond precision. IDs, enum values, paths, options, and event payloads use text/JSON columns.
 - Row-mapping closures extract raw optional strings; parsing happens outside the rusqlite closure so malformed values become `StoreError` values.
@@ -222,7 +223,7 @@ This applies only to communication. Code, code comments, commit messages, and te
 
 ## Planned architecture and invariants
 
-The remaining roadmap is M3 worktree diff review/merge and unified permissions/approvals → M4 usage/quota tracking and rule-based routing/fallback → M5 project memory, handoff packets, and built-in MCP server → M6 lead-agent delegation and parallel race/compare → M7 packaging.
+The remaining roadmap is M3 worktree discard/conflict resolution and unified permissions/approvals → M4 usage/quota tracking and rule-based routing/fallback → M5 project memory, handoff packets, and built-in MCP server → M6 lead-agent delegation and parallel race/compare → M7 packaging.
 
 When implementing roadmap items:
 

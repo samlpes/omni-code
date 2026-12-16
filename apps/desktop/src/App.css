@@ -173,6 +173,8 @@ input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); }
 .review { gap: 10px; }
 .review > .row { justify-content: space-between; flex: none; }
 .review h3 { margin: 0 0 4px; }
+.merge-confirm { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; max-width: none; flex: none; }
+.merge-confirm span { flex: 1; min-width: 260px; }
 .review-scroll { flex: 1; min-height: 0; overflow: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; }
 .review-scroll .diff { max-height: none; border: none; }
 

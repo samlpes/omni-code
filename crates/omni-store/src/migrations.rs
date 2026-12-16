@@ -65,6 +65,10 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE tasks ADD COLUMN base_commit TEXT;
     "#,
+    // 5: original destination branch for safe worktree merges
+    r#"
+    ALTER TABLE tasks ADD COLUMN target_branch TEXT;
+    "#,
 ];
 
 pub fn run(conn: &mut Connection) -> rusqlite::Result<()> {

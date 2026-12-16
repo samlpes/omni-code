@@ -158,6 +158,7 @@ impl Store {
             isolation,
             status: TaskStatus::Draft,
             base_commit: None,
+            target_branch: None,
             created_at: at,
             updated_at: at,
         };
@@ -183,7 +184,7 @@ impl Store {
         let mut stmt = conn.prepare(&format!(
             "SELECT {TASK_COLS} FROM tasks WHERE project_id = ?1 ORDER BY created_at DESC"
         ))?;
-        let rows = stmt.query_map([project_id.to_string()], |r| Ok(raw(r, 11)))?;
+        let rows = stmt.query_map([project_id.to_string()], |r| Ok(raw(r, 12)))?;
         rows.map(|r| task_from(r?)).collect()
     }
 
@@ -193,17 +194,22 @@ impl Store {
             .query_row(
                 &format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"),
                 [id.to_string()],
-                |r| Ok(raw(r, 11)),
+                |r| Ok(raw(r, 12)),
             )
             .optional()?
             .ok_or_else(|| StoreError::NotFound(format!("task {id}")))?;
         task_from(row)
     }
 
-    pub fn set_task_base_commit(&self, id: TaskId, base_commit: &str) -> Result<()> {
+    pub fn set_task_worktree_origin(
+        &self,
+        id: TaskId,
+        base_commit: &str,
+        target_branch: &str,
+    ) -> Result<()> {
         self.conn().execute(
-            "UPDATE tasks SET base_commit = ?2 WHERE id = ?1 AND base_commit IS NULL",
-            params![id.to_string(), base_commit],
+            "UPDATE tasks SET base_commit = COALESCE(base_commit, ?2), target_branch = COALESCE(target_branch, ?3) WHERE id = ?1",
+            params![id.to_string(), base_commit, target_branch],
         )?;
         Ok(())
     }
@@ -443,7 +449,7 @@ fn endpoint_from(r: RawRow) -> Result<Endpoint> {
     })
 }
 
-const TASK_COLS: &str = "id, project_id, parent_id, title, prompt, provider, isolation, status, created_at, updated_at, base_commit";
+const TASK_COLS: &str = "id, project_id, parent_id, title, prompt, provider, isolation, status, created_at, updated_at, base_commit, target_branch";
 const SESSION_COLS: &str =
     "id, task_id, provider, model, options, cwd, status, started_at, ended_at";
 
@@ -507,6 +513,7 @@ fn task_from(r: RawRow) -> Result<Task> {
         created_at: parse_ts(req(&r, 8)?)?,
         updated_at: parse_ts(req(&r, 9)?)?,
         base_commit: r[10].clone(),
+        target_branch: r[11].clone(),
     })
 }
 
@@ -609,12 +616,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(t.base_commit, None);
-        s.set_task_base_commit(t.id, "base-sha").unwrap();
-        s.set_task_base_commit(t.id, "replacement").unwrap();
-        assert_eq!(
-            s.get_task(t.id).unwrap().base_commit.as_deref(),
-            Some("base-sha")
-        );
+        assert_eq!(t.target_branch, None);
+        s.set_task_worktree_origin(t.id, "base-sha", "main")
+            .unwrap();
+        s.set_task_worktree_origin(t.id, "replacement", "other")
+            .unwrap();
+        let saved = s.get_task(t.id).unwrap();
+        assert_eq!(saved.base_commit.as_deref(), Some("base-sha"));
+        assert_eq!(saved.target_branch.as_deref(), Some("main"));
         s.set_task_status(t.id, TaskStatus::Running).unwrap();
         let tasks = s.list_tasks(p.id).unwrap();
         assert_eq!(tasks.len(), 1);

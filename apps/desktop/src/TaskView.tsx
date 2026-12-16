@@ -163,7 +163,7 @@ export function TaskView(props: {
         />
       )}
       {tab.kind === "session" && <Chat key={tab.id} sessionId={tab.id} onError={onError} onSettled={settled} />}
-      {tab.kind === "review" && <Review taskId={task.id} />}
+      {tab.kind === "review" && <Review task={task} onMerged={onTaskChanged} />}
     </div>
   );
 }

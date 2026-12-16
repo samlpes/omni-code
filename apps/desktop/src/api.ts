@@ -29,6 +29,7 @@ export interface Task {
   isolation: Isolation;
   status: TaskStatus;
   base_commit: string | null;
+  target_branch: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -44,6 +45,14 @@ export interface WorkspaceReview {
   base_commit: string;
   patch: string;
   truncated: boolean;
+  has_uncommitted_changes: boolean;
+}
+
+export interface WorkspaceMerge {
+  source_branch: string;
+  target_branch: string;
+  target_commit: string;
+  merged: boolean;
 }
 
 export interface NewTask {
@@ -145,6 +154,7 @@ export const api = {
   listTasks: (projectId: string) => invoke<Task[]>("list_tasks", { projectId }),
   createTask: (task: NewTask) => invoke<Task>("create_task", { task }),
   reviewWorktree: (taskId: string) => invoke<WorkspaceReview>("review_worktree", { taskId }),
+  mergeWorktree: (taskId: string) => invoke<WorkspaceMerge>("merge_worktree", { taskId }),
 
   detectProviders: () => invoke<Detection[]>("detect_providers"),
   listSessions: (taskId: string) => invoke<Session[]>("list_sessions", { taskId }),

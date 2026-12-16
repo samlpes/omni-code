@@ -28,6 +28,8 @@ pub struct PreparedWorktree {
     pub path: PathBuf,
     /// Present only when this call created the worktree.
     pub base_commit: Option<String>,
+    /// Present only when this call created the worktree.
+    pub target_branch: Option<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -36,6 +38,15 @@ pub struct WorkspaceReview {
     pub base_commit: String,
     pub patch: String,
     pub truncated: bool,
+    pub has_uncommitted_changes: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct WorkspaceMerge {
+    pub source_branch: String,
+    pub target_branch: String,
+    pub target_commit: String,
+    pub merged: bool,
 }
 
 #[derive(Default)]
@@ -65,8 +76,18 @@ impl Workspace {
             return validate(&path, &branch).await.map(|path| PreparedWorktree {
                 path,
                 base_commit: None,
+                target_branch: None,
             });
         }
+        let target_branch = git(&repo, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .await
+            .map_err(|_| {
+                WorkspaceError::Invalid(
+                    "Create a worktree from a branch, not a detached HEAD".into(),
+                )
+            })?
+            .trim()
+            .to_owned();
         git(
             &repo,
             [
@@ -83,6 +104,7 @@ impl Workspace {
         Ok(PreparedWorktree {
             path,
             base_commit: Some(base_commit),
+            target_branch: Some(target_branch),
         })
     }
 
@@ -106,23 +128,12 @@ impl Workspace {
             .await?
             .trim()
             .to_owned();
-        let ancestor = git_output(
-            &path,
-            [
-                OsStr::new("merge-base"),
-                OsStr::new("--is-ancestor"),
-                OsStr::new(&base_commit),
-                OsStr::new("HEAD"),
-            ],
-            1024,
-        )
-        .await?;
-        if ancestor.status.code() == Some(1) {
+        if !is_ancestor(&path, &base_commit, "HEAD").await? {
             return Err(WorkspaceError::Invalid(format!(
                 "base {base_commit} is not an ancestor of {branch}"
             )));
         }
-        check_git_status(&ancestor, false)?;
+        let has_uncommitted_changes = !checkout_is_clean(&path).await?;
 
         let mut patch = Vec::new();
         let tracked = git_output(
@@ -202,6 +213,113 @@ impl Workspace {
             base_commit,
             patch: String::from_utf8_lossy(&patch).into_owned(),
             truncated,
+            has_uncommitted_changes,
+        })
+    }
+
+    /// Merges a clean task branch into its original clean target branch.
+    pub async fn merge(
+        &self,
+        repo: &Path,
+        task_id: TaskId,
+        base_commit: &str,
+        target_branch: &str,
+    ) -> Result<WorkspaceMerge> {
+        let _preparing = self.preparing.lock().await;
+        let repo = std::fs::canonicalize(repo)?;
+        let source_branch = format!("omni/{task_id}");
+        let path = repo
+            .join(".omni")
+            .join("worktrees")
+            .join(task_id.to_string());
+        let path = validate(&path, &source_branch).await?;
+        let base = format!("{base_commit}^{{commit}}");
+        let base_commit = git(&path, ["rev-parse", "--verify", &base])
+            .await?
+            .trim()
+            .to_owned();
+        if !is_ancestor(&path, &base_commit, "HEAD").await? {
+            return Err(WorkspaceError::Invalid(format!(
+                "base {base_commit} is not an ancestor of {source_branch}"
+            )));
+        }
+        if !is_ancestor(&repo, &base_commit, "HEAD").await? {
+            return Err(WorkspaceError::Invalid(format!(
+                "base {base_commit} is not an ancestor of {target_branch}"
+            )));
+        }
+        let actual_target = git(&repo, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .await
+            .map_err(|_| WorkspaceError::Invalid("The main project is not on a branch".into()))?;
+        if actual_target.trim() != target_branch {
+            return Err(WorkspaceError::Invalid(format!(
+                "The main project is on {}, but this task started from {target_branch}",
+                actual_target.trim()
+            )));
+        }
+        if merge_head(&repo).await?.is_file() {
+            return Err(WorkspaceError::Invalid(
+                "The main project already has a merge in progress".into(),
+            ));
+        }
+        if !checkout_is_clean(&path).await? {
+            return Err(WorkspaceError::Invalid(
+                "The task worktree has uncommitted changes. Commit or stash them before merging"
+                    .into(),
+            ));
+        }
+        if !checkout_is_clean(&repo).await? {
+            return Err(WorkspaceError::Invalid(
+                "The main project has uncommitted changes. Commit or stash them before merging"
+                    .into(),
+            ));
+        }
+
+        let source_commit = git(&path, ["rev-parse", "--verify", "HEAD"])
+            .await?
+            .trim()
+            .to_owned();
+        let mut merged = false;
+        if !is_ancestor(&repo, &source_commit, "HEAD").await? {
+            let output = git_output(
+                &repo,
+                [
+                    OsStr::new("merge"),
+                    OsStr::new("--no-ff"),
+                    OsStr::new("--no-edit"),
+                    OsStr::new(&source_branch),
+                ],
+                MAX_GIT_METADATA_BYTES,
+            )
+            .await?;
+            if output.truncated || !output.status.success() {
+                let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                let mut message = if detail.is_empty() {
+                    format!("Git could not merge {source_branch} into {target_branch}")
+                } else {
+                    format!("Git could not merge {source_branch} into {target_branch}: {detail}")
+                };
+                if merge_head(&repo).await?.is_file() {
+                    match git(&repo, ["merge", "--abort"]).await {
+                        Ok(_) => message.push_str(". The conflicted merge was aborted"),
+                        Err(error) => {
+                            message.push_str(&format!(". Merge abort also failed: {error}"));
+                        }
+                    }
+                }
+                return Err(WorkspaceError::Git(message));
+            }
+            merged = true;
+        }
+        let target_commit = git(&repo, ["rev-parse", "--verify", "HEAD"])
+            .await?
+            .trim()
+            .to_owned();
+        Ok(WorkspaceMerge {
+            source_branch,
+            target_branch: target_branch.into(),
+            target_commit,
+            merged,
         })
     }
 }
@@ -231,6 +349,44 @@ async fn exclude_omni_dir(repo: &Path) -> Result<()> {
     };
     std::fs::write(&exclude, format!("{current}{sep}{ENTRY}\n"))?;
     Ok(())
+}
+
+async fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    let output = git_output(
+        repo,
+        [
+            OsStr::new("merge-base"),
+            OsStr::new("--is-ancestor"),
+            OsStr::new(ancestor),
+            OsStr::new(descendant),
+        ],
+        1024,
+    )
+    .await?;
+    if output.status.code() == Some(1) {
+        return Ok(false);
+    }
+    check_git_status(&output, false)?;
+    Ok(true)
+}
+
+async fn checkout_is_clean(path: &Path) -> Result<bool> {
+    let status = git_output(
+        path,
+        ["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+        MAX_GIT_METADATA_BYTES,
+    )
+    .await?;
+    if status.truncated {
+        return Ok(false);
+    }
+    check_git_status(&status, false)?;
+    Ok(status.stdout.is_empty())
+}
+
+async fn merge_head(repo: &Path) -> Result<PathBuf> {
+    let path = git(repo, ["rev-parse", "--git-path", "MERGE_HEAD"]).await?;
+    Ok(repo.join(path.trim()))
 }
 
 fn ensure_real_dir(path: &Path) -> Result<()> {
@@ -373,7 +529,7 @@ mod tests {
 
     fn repository() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        git_test(dir.path(), &["init", "--quiet"]);
+        git_test(dir.path(), &["init", "--quiet", "--initial-branch=main"]);
         git_test(dir.path(), &["config", "user.name", "Omni Test"]);
         git_test(
             dir.path(),
@@ -396,6 +552,7 @@ mod tests {
         );
         let prepared = first.unwrap();
         let base_commit = prepared.base_commit.clone().unwrap();
+        assert_eq!(prepared.target_branch.as_deref(), Some("main"));
         assert_eq!(
             git(repo.path(), ["rev-parse", "HEAD"])
                 .await
@@ -407,6 +564,7 @@ mod tests {
         let reused = second.unwrap();
         assert_eq!(reused.path, path);
         assert_eq!(reused.base_commit, None);
+        assert_eq!(reused.target_branch, None);
         assert!(path.ends_with(format!(".omni/worktrees/{task}")));
         assert_eq!(
             std::fs::read_to_string(path.join("note.txt")).unwrap(),
@@ -449,6 +607,7 @@ mod tests {
         let clean = workspace.review(repo.path(), task, &base).await.unwrap();
         assert!(clean.patch.is_empty());
         assert!(!clean.truncated);
+        assert!(!clean.has_uncommitted_changes);
 
         std::fs::write(path.join("committed.txt"), "committed edit\n").unwrap();
         git_test(&path, &["add", "committed.txt"]);
@@ -470,6 +629,7 @@ mod tests {
             assert!(review.patch.contains(expected), "missing {expected:?}");
         }
         assert!(!review.truncated);
+        assert!(review.has_uncommitted_changes);
     }
 
     #[tokio::test]
@@ -494,6 +654,205 @@ mod tests {
         let review = workspace.review(repo.path(), task, &base).await.unwrap();
         assert!(review.truncated);
         assert!(review.patch.len() <= MAX_REVIEW_BYTES);
+    }
+
+    #[tokio::test]
+    async fn merges_committed_work_and_preserves_the_task_worktree() {
+        let repo = repository();
+        let workspace = Workspace::default();
+        let task = TaskId::new();
+        let prepared = workspace.prepare(repo.path(), task).await.unwrap();
+        let base = prepared.base_commit.unwrap();
+        let target = prepared.target_branch.unwrap();
+        let path = prepared.path;
+
+        std::fs::write(path.join("from-task.txt"), "task\n").unwrap();
+        git_test(&path, &["add", "from-task.txt"]);
+        git_test(&path, &["commit", "--quiet", "-m", "task work"]);
+        std::fs::write(repo.path().join("from-main.txt"), "main\n").unwrap();
+        git_test(repo.path(), &["add", "from-main.txt"]);
+        git_test(repo.path(), &["commit", "--quiet", "-m", "main advanced"]);
+
+        let merged = workspace
+            .merge(repo.path(), task, &base, &target)
+            .await
+            .unwrap();
+        assert!(merged.merged);
+        assert_eq!(merged.source_branch, format!("omni/{task}"));
+        assert_eq!(merged.target_branch, "main");
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("from-task.txt")).unwrap(),
+            "task\n"
+        );
+        let parents = git(repo.path(), ["show", "-s", "--format=%P", "HEAD"])
+            .await
+            .unwrap();
+        assert_eq!(parents.split_whitespace().count(), 2);
+        assert_eq!(
+            merged.target_commit,
+            git(repo.path(), ["rev-parse", "HEAD"])
+                .await
+                .unwrap()
+                .trim()
+        );
+
+        let repeated = workspace
+            .merge(repo.path(), task, &base, &target)
+            .await
+            .unwrap();
+        assert!(!repeated.merged);
+        assert_eq!(repeated.target_commit, merged.target_commit);
+        assert!(path.is_dir());
+        assert_eq!(
+            git(&path, ["symbolic-ref", "--short", "HEAD"])
+                .await
+                .unwrap()
+                .trim(),
+            format!("omni/{task}")
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_refuses_staged_unstaged_and_untracked_changes() {
+        let repo = repository();
+        let workspace = Workspace::default();
+        let task = TaskId::new();
+        let prepared = workspace.prepare(repo.path(), task).await.unwrap();
+        let base = prepared.base_commit.unwrap();
+        let target = prepared.target_branch.unwrap();
+        let path = prepared.path;
+        std::fs::write(path.join("task.txt"), "committed task work\n").unwrap();
+        git_test(&path, &["add", "task.txt"]);
+        git_test(&path, &["commit", "--quiet", "-m", "task work"]);
+
+        for checkout in [&path, repo.path()] {
+            let label = if checkout == path {
+                "task worktree"
+            } else {
+                "main project"
+            };
+            std::fs::write(checkout.join("staged.txt"), "staged\n").unwrap();
+            git_test(checkout, &["add", "staged.txt"]);
+            let error = workspace
+                .merge(repo.path(), task, &base, &target)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(label), "{error}");
+            git_test(checkout, &["reset", "--quiet", "HEAD"]);
+            std::fs::remove_file(checkout.join("staged.txt")).unwrap();
+
+            std::fs::write(checkout.join("note.txt"), "unstaged\n").unwrap();
+            let error = workspace
+                .merge(repo.path(), task, &base, &target)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(label), "{error}");
+            std::fs::write(checkout.join("note.txt"), "committed\n").unwrap();
+
+            std::fs::write(checkout.join("untracked.txt"), "untracked\n").unwrap();
+            let error = workspace
+                .merge(repo.path(), task, &base, &target)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(label), "{error}");
+            std::fs::remove_file(checkout.join("untracked.txt")).unwrap();
+        }
+
+        assert!(
+            workspace
+                .merge(repo.path(), task, &base, &target)
+                .await
+                .unwrap()
+                .merged
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_rejects_wrong_branches_and_invalid_ancestry() {
+        let repo = repository();
+        let workspace = Workspace::default();
+        let task = TaskId::new();
+        let prepared = workspace.prepare(repo.path(), task).await.unwrap();
+        let base = prepared.base_commit.unwrap();
+        let target = prepared.target_branch.unwrap();
+        let path = prepared.path;
+        std::fs::write(path.join("task.txt"), "task\n").unwrap();
+        git_test(&path, &["add", "task.txt"]);
+        git_test(&path, &["commit", "--quiet", "-m", "task work"]);
+
+        git_test(repo.path(), &["checkout", "--quiet", "-b", "other"]);
+        let error = workspace
+            .merge(repo.path(), task, &base, &target)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("started from main"));
+        git_test(repo.path(), &["checkout", "--quiet", "main"]);
+        assert!(
+            workspace
+                .merge(repo.path(), task, "not-a-commit", &target)
+                .await
+                .is_err()
+        );
+
+        std::fs::write(repo.path().join("second.txt"), "second\n").unwrap();
+        git_test(repo.path(), &["add", "second.txt"]);
+        git_test(repo.path(), &["commit", "--quiet", "-m", "second"]);
+        let second_task = TaskId::new();
+        let second = workspace.prepare(repo.path(), second_task).await.unwrap();
+        git_test(repo.path(), &["reset", "--hard", "--quiet", "HEAD^"]);
+        let error = workspace
+            .merge(
+                repo.path(),
+                second_task,
+                &second.base_commit.unwrap(),
+                &second.target_branch.unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not an ancestor of main"));
+    }
+
+    #[tokio::test]
+    async fn conflicted_merge_is_aborted_without_losing_either_branch() {
+        let repo = repository();
+        let workspace = Workspace::default();
+        let task = TaskId::new();
+        let prepared = workspace.prepare(repo.path(), task).await.unwrap();
+        let base = prepared.base_commit.unwrap();
+        let target = prepared.target_branch.unwrap();
+        let path = prepared.path;
+        std::fs::write(path.join("note.txt"), "task version\n").unwrap();
+        git_test(&path, &["add", "note.txt"]);
+        git_test(&path, &["commit", "--quiet", "-m", "task edit"]);
+        let source_before = git(&path, ["rev-parse", "HEAD"]).await.unwrap();
+
+        std::fs::write(repo.path().join("note.txt"), "main version\n").unwrap();
+        git_test(repo.path(), &["add", "note.txt"]);
+        git_test(repo.path(), &["commit", "--quiet", "-m", "main edit"]);
+        let target_before = git(repo.path(), ["rev-parse", "HEAD"]).await.unwrap();
+
+        let error = workspace
+            .merge(repo.path(), task, &base, &target)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("aborted"), "{error}");
+        assert_eq!(
+            git(repo.path(), ["rev-parse", "HEAD"]).await.unwrap(),
+            target_before
+        );
+        assert_eq!(
+            git(&path, ["rev-parse", "HEAD"]).await.unwrap(),
+            source_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("note.txt")).unwrap(),
+            "main version\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.join("note.txt")).unwrap(),
+            "task version\n"
+        );
+        assert!(!merge_head(repo.path()).await.unwrap().exists());
     }
 
     #[tokio::test]

@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Omni-Code · Current user workflow</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e14;
+      --panel: #111722;
+      --panel-2: #151d2a;
+      --line: #2a3546;
+      --text: #edf2f7;
+      --muted: #9aa8ba;
+      --blue: #75a7ff;
+      --green: #62d6a4;
+      --amber: #f2bd6b;
+      --violet: #b5a0ff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: radial-gradient(circle at 50% -10%, #172238 0, var(--bg) 42%);
+      color: var(--text);
+      font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    main { width: min(1120px, calc(100% - 40px)); margin: 0 auto; padding: 48px 0 56px; }
+    header { margin-bottom: 30px; }
+    .eyebrow { color: var(--blue); font-size: 12px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; }
+    h1 { margin: 8px 0 8px; font-size: clamp(28px, 5vw, 44px); line-height: 1.15; letter-spacing: -.035em; }
+    h2 { margin: 0; font-size: 19px; }
+    h3 { margin: 0 0 5px; font-size: 16px; }
+    p { margin: 6px 0 0; }
+    .subtitle, .muted { color: var(--muted); }
+    .subtitle { max-width: 720px; font-size: 16px; }
+    .legend { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 20px; color: var(--muted); font-size: 13px; }
+    .legend span { display: inline-flex; align-items: center; gap: 7px; }
+    .key { width: 9px; height: 9px; border-radius: 50%; background: var(--blue); }
+    .key.recommended { background: var(--green); }
+    .key.choice { background: var(--violet); }
+    .key.caution { background: var(--amber); }
+    .flow { display: flex; flex-direction: column; align-items: stretch; }
+    .node {
+      position: relative;
+      width: min(700px, 100%);
+      margin: 0 auto;
+      padding: 20px 22px;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      background: linear-gradient(145deg, var(--panel-2), var(--panel));
+      box-shadow: 0 10px 30px #0002;
+    }
+    .node.recommended { border-color: #347c64; }
+    .node.caution { border-color: #745b35; }
+    .step { display: flex; align-items: flex-start; gap: 14px; }
+    .number {
+      flex: 0 0 auto;
+      display: grid;
+      place-items: center;
+      width: 30px;
+      height: 30px;
+      border: 1px solid #40516a;
+      border-radius: 9px;
+      color: var(--blue);
+      background: #0d1420;
+      font: 700 13px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .arrow { height: 38px; display: grid; place-items: center; color: #62728a; font-size: 24px; }
+    .arrow::before { content: "↓"; }
+    .tag {
+      display: inline-block;
+      margin-left: 8px;
+      padding: 2px 7px;
+      border-radius: 99px;
+      color: var(--green);
+      background: #62d6a414;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: .03em;
+      vertical-align: 2px;
+      text-transform: uppercase;
+    }
+    .tag.choice { color: var(--violet); background: #b5a0ff14; }
+    .tag.caution { color: var(--amber); background: #f2bd6b14; }
+    .ui { color: var(--blue); font-weight: 650; }
+    code { color: #c8d6e8; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .9em; }
+    .choice-label { margin: 0 auto -2px; color: var(--muted); font-size: 12px; text-align: center; text-transform: uppercase; letter-spacing: .12em; }
+    .branches { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; width: 100%; }
+    .branches .node { width: 100%; height: 100%; }
+    .branch-arrows { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; width: 100%; }
+    .branch-arrows .arrow { width: 100%; }
+    .branch-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .loop {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin-top: 16px;
+    }
+    .mini { padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: #0c111a; }
+    .mini strong { display: block; font-size: 13px; }
+    .mini span { color: var(--muted); font-size: 12px; }
+    .return { margin-top: 14px; color: var(--green); font-size: 12px; text-align: center; }
+    .notes { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 34px; }
+    .note { padding: 20px 22px; border-top: 1px solid var(--line); background: #11172266; }
+    .note ul { margin: 10px 0 0; padding-left: 19px; color: var(--muted); }
+    .note li + li { margin-top: 7px; }
+    .note strong { color: var(--text); }
+    footer { margin-top: 26px; padding-top: 18px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+    @media (max-width: 700px) {
+      main { width: min(100% - 24px, 600px); padding-top: 28px; }
+      .branches, .notes { grid-template-columns: 1fr; }
+      .branch-arrows { grid-template-columns: 1fr; }
+      .branch-arrows .arrow:first-child { display: none; }
+      .loop { grid-template-columns: 1fr; }
+      .node { padding: 17px; }
+    }
+    @media print {
+      :root { color-scheme: light; }
+      body { background: white; color: #17202c; font-size: 11px; }
+      main { width: 100%; padding: 0; }
+      .node { background: white; box-shadow: none; break-inside: avoid; }
+      .subtitle, .muted, .note ul, footer, .mini span { color: #4c596a; }
+      .notes { margin-top: 20px; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="eyebrow">Omni-Code · Product guide</div>
+    <h1>Current user workflow</h1>
+    <p class="subtitle">How to move from a project folder to an agent session, review the result, and continue the conversation. This chart describes the desktop app as implemented today—not future roadmap features.</p>
+    <div class="legend" aria-label="Chart legend">
+      <span><i class="key"></i>Available action</span>
+      <span><i class="key recommended"></i>Recommended path</span>
+      <span><i class="key choice"></i>Your choice</span>
+      <span><i class="key caution"></i>Important limitation</span>
+    </div>
+  </header>
+
+  <section class="flow" aria-label="Omni-Code workflow graph">
+    <article class="node">
+      <div class="step"><span class="number">1</span><div><h2>Open the desktop app and add a project</h2><p>Click <span class="ui">+</span> beside <strong>Projects</strong>, then choose a folder—usually a Git repository. This is where agents will work.</p></div></div>
+    </article>
+    <div class="arrow" aria-hidden="true"></div>
+
+    <article class="node">
+      <div class="step"><span class="number">2</span><div><h2>Prepare an agent</h2><p>Open <span class="ui">Agents → ⚙</span>. Use an installed, signed-in CLI, or add an OpenAI-compatible API endpoint with its model and key. Click <span class="ui">Re-check</span> after setup.</p></div></div>
+      <div class="loop">
+        <div class="mini"><strong>CLI subscription</strong><span>Claude Code, Codex, Gemini, or Kimi. Sign in once in your own terminal.</span></div>
+        <div class="mini"><strong>API provider</strong><span>DeepSeek, Moonshot, OpenRouter, Ollama, or a compatible endpoint.</span></div>
+        <div class="mini"><strong>Credentials</strong><span>CLIs keep their own login. API keys go in the operating-system keyring.</span></div>
+      </div>
+    </article>
+    <div class="arrow" aria-hidden="true"></div>
+
+    <article class="node">
+      <div class="step"><span class="number">3</span><div><h2>Create a focused task</h2><p>Click <span class="ui">+ New task</span>. Give it a clear title, describe the desired result, and choose a default agent.</p></div></div>
+    </article>
+    <div class="arrow" aria-hidden="true"></div>
+
+    <p class="choice-label">Choose where the work happens</p>
+    <div class="branch-arrows" aria-hidden="true"><div class="arrow"></div><div class="arrow"></div></div>
+    <div class="branches">
+      <article class="node">
+        <div class="branch-title"><h3>In place <span class="tag choice">Direct</span></h3></div>
+        <p>The agent edits the project folder itself. Useful for quick work when you are comfortable changing the current checkout.</p>
+      </article>
+      <article class="node recommended">
+        <div class="branch-title"><h3>Git worktree <span class="tag">Recommended</span></h3></div>
+        <p>The first session creates a separate branch and checkout for this task. Your starting commit is saved so the Changes tab can compare against it.</p>
+      </article>
+    </div>
+    <div class="branch-arrows" aria-hidden="true"><div class="arrow"></div><div class="arrow"></div></div>
+
+    <article class="node">
+      <div class="step"><span class="number">4</span><div><h2>Open the <span class="ui">+</span> tab and choose how to run</h2><p>For the managed path, select the provider, optional model, and permission mode; then click <span class="ui">Start agent</span>. Read the permission-mode hint before launching.</p></div></div>
+    </article>
+    <div class="arrow" aria-hidden="true"></div>
+
+    <div class="branches">
+      <article class="node recommended">
+        <div class="branch-title"><h3>Managed agent session <span class="tag">Recommended</span></h3></div>
+        <p>Chat with the agent while Omni-Code records history and shows streamed responses, tool activity, edits, token use, and cost when supplied.</p>
+        <div class="loop">
+          <div class="mini"><strong>Send and follow up</strong><span>Enter sends; Shift+Enter adds a line. Messages sent while busy are queued.</span></div>
+          <div class="mini"><strong>Review approvals</strong><span>Read each requested action, then choose Allow or Deny.</span></div>
+          <div class="mini"><strong>Control the run</strong><span>Stop turn interrupts current work. End session stops the process; another message resumes it.</span></div>
+        </div>
+        <div class="return">↩ Send another message whenever you want to refine the result</div>
+      </article>
+      <article class="node caution">
+        <div class="branch-title"><h3>Raw terminal <span class="tag caution">Unmanaged</span></h3></div>
+        <p>Alternatively, open a shell or agent CLI and type commands directly.</p>
+        <p><strong>Important:</strong> Omni-Code cannot track usage or enforce permissions here. For a worktree task, start a session first so its checkout exists.</p>
+      </article>
+    </div>
+    <div class="branch-arrows" aria-hidden="true"><div class="arrow"></div><div class="arrow"></div></div>
+
+    <article class="node recommended">
+      <div class="step"><span class="number">5</span><div><h2>Inspect the result</h2><p>Expand tool calls and edits in chat. For a worktree task, open <span class="ui">Changes</span> to see committed, staged, unstaged, and untracked differences from the starting commit. Click <span class="ui">Refresh</span> after new work.</p></div></div>
+    </article>
+    <div class="arrow" aria-hidden="true"></div>
+
+    <article class="node">
+      <div class="step"><span class="number">6</span><div><h2>Accept, refine, or finish</h2><p>Send a follow-up if changes are needed. To merge, end the task&apos;s agent sessions and commit or stash any uncommitted edits in both the task and main checkouts. Then click <span class="ui">Merge into [branch]</span> and confirm. Omni-Code keeps the task branch and worktree; it never pushes or deletes them.</p></div></div>
+    </article>
+  </section>
+
+  <section class="notes" aria-label="Current boundaries and recommended practice">
+    <article class="note">
+      <h2>Recommended everyday path</h2>
+      <ul>
+        <li>Use a <strong>Git worktree</strong> for isolated, reviewable work.</li>
+        <li>Use a <strong>managed agent</strong> when you want history, usage display, and approvals.</li>
+        <li>Write one clear task at a time and inspect diffs before accepting the result.</li>
+        <li>Prefer the default or least-permissive mode that can complete the task.</li>
+      </ul>
+    </article>
+    <article class="note">
+      <h2>Not currently done inside Omni-Code</h2>
+      <ul>
+        <li><strong>No automatic commit, stash, discard, or conflict-resolution UI.</strong> Merge requires clean, committed checkouts; conflicts are aborted for external resolution.</li>
+        <li><strong>No automatic Changes refresh</strong>; use Refresh manually.</li>
+        <li>Large change sets are capped at <strong>1 MiB</strong>; inspect the rest in a terminal.</li>
+        <li>Removing a project leaves files on disk, but removes its tasks, sessions, and history from Omni-Code.</li>
+      </ul>
+    </article>
+  </section>
+
+  <footer>Checked against the current React interface on 16 December 2026: App.tsx, TaskView.tsx, Chat.tsx, Settings.tsx, and Review.tsx. Offline, self-contained, and safe to print.</footer>
+</main>
+</body>
+</html>

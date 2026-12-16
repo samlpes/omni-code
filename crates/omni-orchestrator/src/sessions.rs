@@ -156,8 +156,8 @@ impl SessionManager {
                     .workspace
                     .prepare(&project.root, task.id)
                     .await?;
-                if let Some(base) = prepared.base_commit {
-                    store.set_task_base_commit(task.id, &base)?;
+                if let (Some(base), Some(target)) = (prepared.base_commit, prepared.target_branch) {
+                    store.set_task_worktree_origin(task.id, &base, &target)?;
                 }
                 prepared.path
             }

@@ -2,6 +2,7 @@ mod commands;
 mod providers;
 mod sessions;
 mod terminal;
+mod workspace;
 
 use omni_adapters::{AgentAdapter, acp::AcpAdapter, claude::ClaudeAdapter, codex::CodexAdapter};
 use omni_agentloop::ApiAdapter;
@@ -75,6 +76,7 @@ pub fn run() {
             terminal::write_terminal,
             terminal::resize_terminal,
             terminal::close_terminal,
+            workspace::review_worktree,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Omni-Code");

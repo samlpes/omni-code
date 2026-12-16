@@ -157,6 +157,7 @@ impl Store {
             provider,
             isolation,
             status: TaskStatus::Draft,
+            base_commit: None,
             created_at: at,
             updated_at: at,
         };
@@ -182,7 +183,7 @@ impl Store {
         let mut stmt = conn.prepare(&format!(
             "SELECT {TASK_COLS} FROM tasks WHERE project_id = ?1 ORDER BY created_at DESC"
         ))?;
-        let rows = stmt.query_map([project_id.to_string()], |r| Ok(raw(r, 10)))?;
+        let rows = stmt.query_map([project_id.to_string()], |r| Ok(raw(r, 11)))?;
         rows.map(|r| task_from(r?)).collect()
     }
 
@@ -192,11 +193,19 @@ impl Store {
             .query_row(
                 &format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"),
                 [id.to_string()],
-                |r| Ok(raw(r, 10)),
+                |r| Ok(raw(r, 11)),
             )
             .optional()?
             .ok_or_else(|| StoreError::NotFound(format!("task {id}")))?;
         task_from(row)
+    }
+
+    pub fn set_task_base_commit(&self, id: TaskId, base_commit: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE tasks SET base_commit = ?2 WHERE id = ?1 AND base_commit IS NULL",
+            params![id.to_string(), base_commit],
+        )?;
+        Ok(())
     }
 
     pub fn set_task_status(&self, id: TaskId, status: TaskStatus) -> Result<()> {
@@ -290,17 +299,31 @@ impl Store {
     /// open and move their running tasks to review.
     pub fn recover_after_restart(&self) -> Result<()> {
         let at = ts(&now());
+        let exited = AgentEvent::Exited { code: None };
+        let payload = serde_json::to_string(&exited)?;
         let conn = self.conn();
-        conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
             "UPDATE tasks SET status = 'awaiting_review', updated_at = ?1
              WHERE status = 'running'",
             [&at],
         )?;
-        conn.execute(
+        // Close each interrupted run in its log too, so a reopened chat does
+        // not show the last turn as still working.
+        tx.execute(
+            "INSERT INTO events (session_id, seq, kind, payload, at)
+             SELECT s.id,
+                    (SELECT COALESCE(MAX(e.seq) + 1, 0) FROM events e WHERE e.session_id = s.id),
+                    ?1, ?2, ?3
+             FROM sessions s WHERE s.status IN ('starting', 'active')",
+            params![exited.kind(), payload, at],
+        )?;
+        tx.execute(
             "UPDATE sessions SET status = 'finished', ended_at = ?1
              WHERE status IN ('starting', 'active')",
             [&at],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -420,8 +443,7 @@ fn endpoint_from(r: RawRow) -> Result<Endpoint> {
     })
 }
 
-const TASK_COLS: &str =
-    "id, project_id, parent_id, title, prompt, provider, isolation, status, created_at, updated_at";
+const TASK_COLS: &str = "id, project_id, parent_id, title, prompt, provider, isolation, status, created_at, updated_at, base_commit";
 const SESSION_COLS: &str =
     "id, task_id, provider, model, options, cwd, status, started_at, ended_at";
 
@@ -484,6 +506,7 @@ fn task_from(r: RawRow) -> Result<Task> {
         status: req(&r, 7)?.parse()?,
         created_at: parse_ts(req(&r, 8)?)?,
         updated_at: parse_ts(req(&r, 9)?)?,
+        base_commit: r[10].clone(),
     })
 }
 
@@ -514,6 +537,43 @@ mod tests {
     fn migrates_to_latest() {
         let s = Store::open_in_memory().unwrap();
         assert_eq!(s.schema_version().unwrap(), migrations::latest());
+    }
+
+    #[test]
+    fn recovery_closes_interrupted_runs_in_the_log() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s.add_project("proj", Path::new("/tmp/proj")).unwrap();
+        let t = s
+            .create_task(p.id, "t", "x", None, Isolation::InPlace)
+            .unwrap();
+        let session = |status| {
+            let id = s
+                .create_session(
+                    t.id,
+                    ProviderId::ClaudeCode,
+                    None,
+                    Default::default(),
+                    Path::new("/tmp/proj"),
+                )
+                .unwrap()
+                .id;
+            s.append_event(id, &AgentEvent::User { text: "hi".into() })
+                .unwrap();
+            s.set_session_status(id, status).unwrap();
+            id
+        };
+        let interrupted = session(SessionStatus::Active);
+        let finished = session(SessionStatus::Finished);
+
+        s.recover_after_restart().unwrap();
+
+        let events = s.list_events(interrupted).unwrap();
+        assert_eq!(events.last(), Some(&(1, AgentEvent::Exited { code: None })));
+        assert_eq!(s.list_events(finished).unwrap().len(), 1);
+        assert_eq!(
+            s.get_session(interrupted).unwrap().status,
+            SessionStatus::Finished
+        );
     }
 
     #[test]
@@ -548,6 +608,13 @@ mod tests {
                 Isolation::Worktree,
             )
             .unwrap();
+        assert_eq!(t.base_commit, None);
+        s.set_task_base_commit(t.id, "base-sha").unwrap();
+        s.set_task_base_commit(t.id, "replacement").unwrap();
+        assert_eq!(
+            s.get_task(t.id).unwrap().base_commit.as_deref(),
+            Some("base-sha")
+        );
         s.set_task_status(t.id, TaskStatus::Running).unwrap();
         let tasks = s.list_tasks(p.id).unwrap();
         assert_eq!(tasks.len(), 1);

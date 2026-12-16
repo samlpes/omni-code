@@ -4,9 +4,9 @@
 
 Omni-Code is a cross-platform desktop workbench for running Claude Code, Codex, Gemini, Kimi, and OpenAI-compatible API providers (DeepSeek, OpenRouter, Ollama, and others) behind one Rust engine. The user chooses the subscription or model for each task.
 
-Milestones M0 (scaffold) and M1 (Claude Code streaming chat) are implemented. The UI supports projects, tasks, multiple sessions per task, provider detection, live Claude chat, queued follow-ups, interruption, stopping/resuming conversations, tool-call rendering, and token/cost display. Worktree tasks can be created but are rejected at session start until M3.
+Milestones M0 (scaffold) and M1 (Claude Code streaming chat) are implemented. The UI supports projects, tasks, multiple sessions per task, provider detection, live Claude chat, queued follow-ups, interruption, stopping/resuming conversations, tool-call rendering, and token/cost display. Worktree tasks run in dedicated per-task Git worktrees and have a read-only Changes review tab; merge/discard and automatic recovery remain M3 work.
 
-M2 provider support is being integrated. The desktop shell registers Claude, Codex, shared ACP (Gemini/Kimi), and configured OpenAI-compatible API adapters; it also exposes endpoint/keyring commands and unmanaged PTY terminals. The React frontend still needs the corresponding provider/settings/terminal integration. Worktree execution, unified policy UI, routing, memory, and advanced orchestration remain roadmap work.
+M2 provider support is integrated across the desktop shell and React frontend: Claude, Codex, shared ACP (Gemini/Kimi), configured OpenAI-compatible API adapters, endpoint/keyring settings, and unmanaged PTY terminals are available. Unified policy UI, worktree merge/discard, routing, memory, and advanced orchestration remain roadmap work.
 
 The stack is Rust 2024 with Tokio, Tauri v2, React 19, TypeScript, and Vite. SQLite is embedded through `rusqlite` (bundled SQLite), and serde defines the IPC/persistence formats.
 
@@ -20,6 +20,7 @@ crates/omni-store/                 SQLite store and forward-only migrations
 crates/omni-adapters/              AgentAdapter contract and CLI protocol adapters
 crates/omni-agentloop/             OpenAI-compatible API loop and built-in tools
 crates/omni-pty/                   Raw unmanaged pseudo-terminal sessions
+crates/omni-workspace/             Per-task Git worktree creation and safe reuse
 crates/omni-orchestrator/          Session lifecycle, persistence, and event broadcast
 apps/desktop/
   package.json / package-lock.json Frontend scripts and locked npm dependencies
@@ -85,7 +86,7 @@ The Cargo workspace uses resolver 3 and includes `crates/*` plus `apps/desktop/s
 
 ### `omni-agentloop`
 
-- `ApiAdapter` implements `AgentAdapter` for OpenAI-compatible Chat Completions endpoints. `api.rs` streams SSE text/reasoning/tool-call deltas and usage through `reqwest`; the first configured model is the default when no session model is supplied.
+- `ApiAdapter` implements `AgentAdapter` for OpenAI-compatible Chat Completions endpoints. `api.rs` streams SSE text/reasoning/tool-call deltas and usage through `reqwest`; each SSE line is capped at 1 MiB before buffering to reject malformed responses without unbounded memory growth. The first configured model is the default when no session model is supplied.
 - `history.rs` rebuilds API message history from persisted `AgentEvent`s on resume and inserts placeholder tool results for calls interrupted before completion.
 - `tools.rs` defines `read_file`, `list_dir`, `search`, `write_file`, `edit_file`, and `run_shell`. File paths are confined to the session root, searches respect `.gitignore`, and outputs are bounded.
 - The interim API policy modes are `ask` (default), `auto_edit`, `yolo`, and `read_only`; writes and shell commands are gated, with approval responses delivered through `AgentInput::Approve`. This is replaced by the unified M3 policy layer.
@@ -98,19 +99,26 @@ The Cargo workspace uses resolver 3 and includes `crates/*` plus `apps/desktop/s
 - Raw terminals run a shell or a discovered Claude/Codex/Gemini/Kimi CLI and stream through a separate Tauri `Channel`. They bypass `AgentEvent`, persistence, policy, and approvals and must be labeled `unmanaged`.
 - Windows `.cmd`/`.bat` programs run through `cmd.exe /c`; Unix tests cover real PTY execution, and a platform-independent test covers split UTF-8 input.
 
+### `omni-workspace`
+
+- `Workspace::prepare` creates `<repo>/.omni/worktrees/<task-id>` from committed `HEAD` on branch `omni/<task-id>` using the Git CLI. A newly created worktree returns its base commit for one-time persistence on `Task`; existing base values are never overwritten.
+- Preparation and review share an async mutex. Symlinked/non-directory paths are rejected; unrelated or stale worktrees produce errors rather than destructive repair.
+- `Workspace::review` compares the recorded base with committed, staged, unstaged, and non-ignored untracked files. Git output is capped at 1 MiB while reading, external diff/textconv helpers are disabled, and truncation is explicit. Legacy worktrees without a base cannot be reviewed safely.
+- Never use force, reset, prune, or automatic deletion here. Existing task edits and branches are preserved. Real temporary-Git-repository tests cover creation, concurrent/idempotent reuse, local-edit preservation, complete reviews, invalid paths/bases, and output limits.
+
 ### `omni-orchestrator`
 
 - `SessionManager` is a clonable `Arc`-based owner of adapters, live inputs, broadcast streams, and the store.
-- One pump task per running process appends non-delta events to SQLite, which assigns zero-based per-session `seq`, then broadcasts persisted and ephemeral events.
+- One pump task per running process appends non-delta events to SQLite, which assigns zero-based per-session `seq`, then broadcasts persisted and ephemeral events. A per-session recording mutex keeps append and broadcast in the same order across concurrent producers.
 - Run-generation numbers prevent an old process's pump from overwriting state for a newer run of the same session.
 - Sending to a stopped/crashed session relaunches it with the latest stored native conversation id and prior event history; API adapters rebuild their request context from that history. A task with no provider currently defaults to Claude Code.
 - `set_adapter`/`remove_adapter` support endpoint configuration at runtime without changing running sessions. Provider probes run concurrently, and `approve` forwards approval decisions to live agents.
-- Worktree execution is explicitly rejected until M3. Routing, delegation, fallback, and racing are not implemented here yet.
+- Worktree tasks call `Workspace::prepare` before creating the session and store the isolated path as `Session.cwd`, so all adapters resume in the same checkout. In-place tasks keep the project root. Routing, delegation, fallback, and racing are not implemented here yet.
 
 ### `omni-store`
 
 - Migrations are SQL strings in `src/migrations.rs`, tracked with `PRAGMA user_version` and applied transactionally. Append migrations; never edit a shipped migration.
-- Schema 1 creates `projects`, `tasks`, `sessions`, and `events`; schema 2 adds JSON-encoded session launch options; schema 3 adds OpenAI-compatible endpoint metadata (never API keys).
+- Schema 1 creates `projects`, `tasks`, `sessions`, and `events`; schema 2 adds JSON-encoded session launch options; schema 3 adds OpenAI-compatible endpoint metadata (never API keys); schema 4 adds nullable task worktree base commits.
 - `append_event` returns a zero-based per-session sequence number and asserts that deltas are not persisted. `list_events` returns `(seq, event)` pairs.
 - Timestamps are UTC RFC 3339 strings with microsecond precision. IDs, enum values, paths, options, and event payloads use text/JSON columns.
 - Row-mapping closures extract raw optional strings; parsing happens outside the rusqlite closure so malformed values become `StoreError` values.
@@ -180,10 +188,28 @@ npm run build
 - Adapter parser tests replay fixtures and assert normalized `AgentEvent` sequences without requiring real CLIs. Keep new recorded fixtures free of personal paths/secrets and reduce initialization records to the fields needed by tests.
 - `omni-orchestrator/tests/fake_claude.rs` is Unix-only. It uses a temporary executable shell script to exercise start, streaming, persistence, multiple turns, stop, resume, and missing-binary failure without a real Claude installation.
 - Frontend tests use Vitest. `chatState.test.ts` covers delta/final replacement, history/live deduplication, reset, tool pairing, usage totals, and tool summaries. `npm run build` type-checks and bundles; it is not a substitute for tests.
-- Future verification in `docs/PLAN.md` includes broader fake-agent integration tests, manual live CLI smoke tests behind a `live` feature, and workspace tests in temporary git repositories. That live feature and the full fake-agent/workspace harnesses do not exist yet.
+- `omni-workspace` tests create real temporary Git repositories. `fake_claude.rs` also proves a worktree session stores and uses its isolated `cwd`.
+- Future verification in `docs/PLAN.md` includes broader fake-agent integration tests and manual live CLI smoke tests behind a `live` feature. That live feature and the full fake-agent harness do not exist yet.
 - TypeScript is strict and rejects unused locals/parameters and switch fallthrough. Follow existing double-quote/semicolon style and typed API boundaries; use `rustfmt` for Rust.
 
 CI runs on pushes to `main` and pull requests. It runs frontend tests/build plus Clippy and Rust tests on Ubuntu 24.04, macOS, and Windows; formatting is checked on Linux. Clippy warnings are errors. There is no separate deployment or release workflow.
+
+## Required AI progress handoffs
+
+Every AI agent that works on this repository must add a short handoff in `progress/` before finishing, including review-only sessions. Name it `YYYY-MM-DDTHH-MM-SS±HHMM-<ai-name>.md` using the current local time, and never overwrite an earlier handoff.
+
+Each handoff must state the local timestamp, AI/agent name, and model used (if the exact model identifier is unavailable, say so rather than guessing). In the simplest useful terms, list the goal, changed files or findings, verification commands and results, and anything the next agent still needs to know.
+
+## Required plain-language communication with the user
+
+The user is not a technical or IT specialist. Everything addressed to the user (chat replies, summaries, questions, and the "what changed" parts of progress handoffs) must be simple and non-technical:
+
+- Lead with what it means for the user: what changed, what works now, what is still broken, and whether they need to do anything.
+- Keep technical terms where they are useful, but explain each one briefly in plain words the first time, e.g. "worktree (a separate copy of the project where an agent can work without touching your main files)".
+- Prefer short sentences and everyday words over jargon, acronyms, and code. Show code, commands, or file paths only when the user needs them, and say what they are for.
+- When asking the user to decide something, explain the options and their trade-offs in plain terms and recommend one.
+
+This applies only to communication. Code, code comments, commit messages, and technical documentation such as this file stay precise and technical.
 
 ## Security and data-handling conventions
 
@@ -196,13 +222,13 @@ CI runs on pushes to `main` and pull requests. It runs frontend tests/build plus
 
 ## Planned architecture and invariants
 
-The remaining roadmap is M2 provider integrations → M3 task isolation and unified permissions/approvals → M4 usage/quota tracking and rule-based routing/fallback → M5 project memory, handoff packets, and built-in MCP server → M6 lead-agent delegation and parallel race/compare → M7 packaging.
+The remaining roadmap is M3 worktree diff review/merge and unified permissions/approvals → M4 usage/quota tracking and rule-based routing/fallback → M5 project memory, handoff packets, and built-in MCP server → M6 lead-agent delegation and parallel race/compare → M7 packaging.
 
 When implementing roadmap items:
 
 - Providers are compiled-in Rust adapters behind `AgentAdapter`. Do not introduce TOML provider manifests or WASM provider plugins; shared protocols such as ACP belong in reusable modules.
 - Prefer structured CLI modes (`claude` stream-json, Codex app-server/exec JSON, ACP). A raw PTY is the fallback and must be labeled `unmanaged` by the policy layer.
 - Keep event streaming on Tauri `ipc::Channel`, coalesced per frame, and preserve the ephemeral-delta/persisted-final contract.
-- Planned worktrees live under `<repo>/.omni/worktrees/<task-id>` on branch `omni/<task-id>`; race mode always uses worktrees.
+- Worktrees live under `<repo>/.omni/worktrees/<task-id>` on branch `omni/<task-id>`; race mode always uses worktrees.
 - Keep provider-specific output behind `AgentEvent`, heavy process/git/DB work in Rust, and credentials in the OS keyring.
 - Keep the engine usable as a library so a headless CLI or TUI can be added without rewriting core logic.

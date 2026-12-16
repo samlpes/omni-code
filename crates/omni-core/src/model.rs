@@ -43,6 +43,8 @@ pub struct Task {
     pub provider: Option<ProviderId>,
     pub isolation: Isolation,
     pub status: TaskStatus,
+    /// Commit from which a worktree task started; set once at creation.
+    pub base_commit: Option<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

@@ -42,6 +42,8 @@ pub enum OrchestratorError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Adapter(#[from] omni_adapters::AdapterError),
+    #[error(transparent)]
+    Workspace(#[from] omni_workspace::WorkspaceError),
     #[error("{0} is not supported yet")]
     NoAdapter(String),
     #[error("{0}")]
@@ -60,6 +62,7 @@ pub struct SessionManager {
 struct Shared {
     store: Arc<Store>,
     adapters: Mutex<HashMap<ProviderId, Arc<dyn AgentAdapter>>>,
+    workspace: omni_workspace::Workspace,
     state: Mutex<State>,
 }
 
@@ -68,7 +71,7 @@ struct State {
     /// Running agents. The generation tells a finishing pump whether the
     /// entry is still its own, or a newer run of the same session.
     live: HashMap<SessionId, Live>,
-    streams: HashMap<SessionId, broadcast::Sender<Envelope>>,
+    streams: HashMap<SessionId, Arc<SessionStream>>,
     stopping: HashSet<SessionId>,
     next_generation: u64,
 }
@@ -78,6 +81,11 @@ struct Live {
     input: mpsc::UnboundedSender<AgentInput>,
 }
 
+struct SessionStream {
+    sender: broadcast::Sender<Envelope>,
+    recording: Mutex<()>,
+}
+
 impl SessionManager {
     pub fn new(store: Arc<Store>, adapters: Vec<Arc<dyn AgentAdapter>>) -> Self {
         let adapters = adapters.into_iter().map(|a| (a.provider(), a)).collect();
@@ -85,6 +93,7 @@ impl SessionManager {
             shared: Arc::new(Shared {
                 store,
                 adapters: Mutex::new(adapters),
+                workspace: Default::default(),
                 state: Mutex::default(),
             }),
         }
@@ -92,6 +101,10 @@ impl SessionManager {
 
     pub fn store(&self) -> &Store {
         &self.shared.store
+    }
+
+    pub fn workspace(&self) -> &omni_workspace::Workspace {
+        &self.shared.workspace
     }
 
     /// Adds or replaces the adapter for its provider (e.g. an API endpoint
@@ -124,11 +137,6 @@ impl SessionManager {
     pub async fn start(&self, req: StartRequest) -> Result<Session> {
         let store = &self.shared.store;
         let task = store.get_task(req.task_id)?;
-        if task.isolation == Isolation::Worktree {
-            return Err(OrchestratorError::Unsupported(
-                "Git worktree isolation arrives in milestone M3; set this task to in-place".into(),
-            ));
-        }
         let provider = req
             .provider
             .or(task.provider.clone())
@@ -140,8 +148,21 @@ impl SessionManager {
         } else {
             task.prompt.clone()
         };
-        let session =
-            store.create_session(task.id, provider, req.model, req.options, &project.root)?;
+        let cwd = match task.isolation {
+            Isolation::InPlace => project.root,
+            Isolation::Worktree => {
+                let prepared = self
+                    .shared
+                    .workspace
+                    .prepare(&project.root, task.id)
+                    .await?;
+                if let Some(base) = prepared.base_commit {
+                    store.set_task_base_commit(task.id, &base)?;
+                }
+                prepared.path
+            }
+        };
+        let session = store.create_session(task.id, provider, req.model, req.options, &cwd)?;
         self.launch(&session, None, Vec::new(), prompt, true)
             .await?;
         Ok(session)
@@ -235,7 +256,7 @@ impl SessionManager {
     /// Live events of a session. Subscribe *before* reading history from the
     /// store, then skip live envelopes whose `seq` is already in that history.
     pub fn subscribe(&self, id: SessionId) -> broadcast::Receiver<Envelope> {
-        self.shared.stream(id).subscribe()
+        self.shared.stream(id).sender.subscribe()
     }
 
     // ---- internals --------------------------------------------------------
@@ -332,16 +353,23 @@ impl Shared {
         self.adapters.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn stream(&self, id: SessionId) -> broadcast::Sender<Envelope> {
+    fn stream(&self, id: SessionId) -> Arc<SessionStream> {
         self.state()
             .streams
             .entry(id)
-            .or_insert_with(|| broadcast::channel(STREAM_CAPACITY).0)
+            .or_insert_with(|| {
+                Arc::new(SessionStream {
+                    sender: broadcast::channel(STREAM_CAPACITY).0,
+                    recording: Mutex::new(()),
+                })
+            })
             .clone()
     }
 
     /// Persists (unless a delta) and broadcasts one event.
     fn record(&self, session_id: SessionId, event: AgentEvent) {
+        let stream = self.stream(session_id);
+        let _recording = stream.recording.lock().unwrap_or_else(|p| p.into_inner());
         let seq = if event.is_delta() {
             None
         } else {
@@ -353,7 +381,7 @@ impl Shared {
                 }
             }
         };
-        let _ = self.stream(session_id).send(Envelope {
+        let _ = stream.sender.send(Envelope {
             session_id,
             seq,
             event,
@@ -397,24 +425,25 @@ async fn pump(
     }
 
     // Only the current run may update shared state; a newer run of this
-    // session may already have replaced us.
-    let stopped = {
+    // session may already have replaced us. The final status is stored before
+    // the session leaves `live`, so `is_live() == false` implies it is visible.
+    let clean = {
         let mut st = shared.state();
         if st.live.get(&session_id).map(|l| l.generation) != Some(generation) {
             return;
         }
+        let clean = st.stopping.remove(&session_id) || matches!(exit_code, Some(Some(0)));
+        shared.set_session_status(
+            session_id,
+            if clean {
+                SessionStatus::Finished
+            } else {
+                SessionStatus::Errored
+            },
+        );
         st.live.remove(&session_id);
-        st.stopping.remove(&session_id)
+        clean
     };
-    let clean = stopped || matches!(exit_code, Some(Some(0)));
-    shared.set_session_status(
-        session_id,
-        if clean {
-            SessionStatus::Finished
-        } else {
-            SessionStatus::Errored
-        },
-    );
     // If a turn was still in progress it never completed.
     let running = shared
         .store
@@ -424,5 +453,64 @@ async fn pump(
         shared.set_task_status(task_id, TaskStatus::Failed);
     } else if running {
         shared.set_task_status(task_id, TaskStatus::AwaitingReview);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn concurrent_records_broadcast_in_store_order() {
+        const WRITERS: usize = 8;
+        const EVENTS_PER_WRITER: usize = 50;
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let project = store.add_project("project", Path::new("project")).unwrap();
+        let task = store
+            .create_task(project.id, "task", "prompt", None, Isolation::InPlace)
+            .unwrap();
+        let session = store
+            .create_session(
+                task.id,
+                ProviderId::ClaudeCode,
+                None,
+                SessionOptions::default(),
+                Path::new("project"),
+            )
+            .unwrap();
+        let manager = SessionManager::new(store.clone(), Vec::new());
+        let mut live = manager.subscribe(session.id);
+
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let shared = manager.shared.clone();
+                std::thread::spawn(move || {
+                    for item in 0..EVENTS_PER_WRITER {
+                        shared.record(
+                            session.id,
+                            AgentEvent::Text {
+                                text: format!("{writer}:{item}"),
+                                delta: false,
+                            },
+                        );
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+
+        let stored = store.list_events(session.id).unwrap();
+        assert_eq!(stored.len(), WRITERS * EVENTS_PER_WRITER);
+        for (expected, (stored_seq, stored_event)) in stored.iter().enumerate() {
+            assert_eq!(*stored_seq, expected as u64);
+            let envelope = live.try_recv().unwrap();
+            assert_eq!(envelope.seq, Some(expected as u64));
+            assert_eq!(&envelope.event, stored_event);
+        }
+        assert!(live.try_recv().is_err());
     }
 }

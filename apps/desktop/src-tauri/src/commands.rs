@@ -15,6 +15,8 @@ pub enum CmdError {
     Orchestrator(#[from] omni_orchestrator::OrchestratorError),
     #[error(transparent)]
     Terminal(#[from] omni_pty::PtyError),
+    #[error(transparent)]
+    Workspace(#[from] omni_workspace::WorkspaceError),
     #[error("{0}")]
     Invalid(String),
 }

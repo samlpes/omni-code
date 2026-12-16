@@ -59,6 +59,8 @@ pub struct AcpClient {
     pending: HashMap<u64, Req>,
     session_id: Option<String>,
     ready: bool,
+    /// The handshake failed; this process will never accept a prompt.
+    failed: bool,
     setup_pending: usize,
     load_supported: bool,
     /// Suppresses the history replay `session/load` streams.
@@ -303,6 +305,7 @@ impl AcpClient {
     /// The handshake failed: report it and fail every queued message.
     fn fatal(&mut self, error: Option<&Value>, out: &mut Vec<Out>) {
         self.push_error(error, out);
+        self.failed = true;
         self.queue.clear();
         out.push(Out::Event(AgentEvent::Done { summary: None }));
     }
@@ -557,6 +560,12 @@ impl Protocol for AcpClient {
     fn on_input(&mut self, input: AgentInput) -> Vec<Out> {
         let mut out = Vec::new();
         match input {
+            AgentInput::Message(_) if self.failed => {
+                out.push(Out::Event(AgentEvent::Error {
+                    message: "the agent session failed to start; stop this session and send again to restart it".into(),
+                }));
+                out.push(Out::Event(AgentEvent::Done { summary: None }));
+            }
             AgentInput::Message(text) => {
                 self.queue.push_back(text);
                 self.pump(&mut out);
@@ -654,10 +663,13 @@ fn emit_call(id: &str, tool: &mut Tool) -> Out {
 
 fn approval_kind(kind: &str, locations: &[String], cwd: &str) -> ApprovalKind {
     let norm = |p: &str| p.replace('\\', "/").to_lowercase();
-    let root = norm(cwd);
-    let outside = locations
-        .iter()
-        .any(|l| !norm(l).starts_with(root.trim_end_matches('/')));
+    let root = norm(cwd).trim_end_matches('/').to_owned();
+    let root_dir = format!("{root}/");
+    // Compare on a path boundary: `/work/proj-x` is not inside `/work/proj`.
+    let outside = locations.iter().any(|l| {
+        let p = norm(l);
+        p != root && !p.starts_with(&root_dir)
+    });
     match kind {
         "read" | "search" => ApprovalKind::Read,
         "edit" | "delete" | "move" if outside => ApprovalKind::WriteOutside,
@@ -893,6 +905,37 @@ mod tests {
         assert!(matches!(&events[1], AgentEvent::Error { message }
             if message.starts_with("API key not valid.") && message.ends_with("Run `x login`.")));
         assert_eq!(events[2], AgentEvent::Done { summary: None });
+    }
+
+    #[test]
+    fn failed_handshake_answers_later_messages() {
+        let mut c = AcpClient::new(cfg());
+        c.start();
+        c.on_input(AgentInput::Message("first".into()));
+        let events = |outs: Vec<Out>| -> Vec<AgentEvent> {
+            outs.into_iter()
+                .filter_map(|o| match o {
+                    Out::Event(e) => Some(e),
+                    Out::Write(_) => None,
+                })
+                .collect()
+        };
+        let failed = events(
+            c.on_line(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"boom"}}"#),
+        );
+        assert_eq!(failed.last(), Some(&AgentEvent::Done { summary: None }));
+        // A later message must not wait forever for a session that never comes.
+        let later = events(c.on_input(AgentInput::Message("again".into())));
+        assert!(matches!(&later[0], AgentEvent::Error { .. }));
+        assert_eq!(later[1], AgentEvent::Done { summary: None });
+    }
+
+    #[test]
+    fn approval_kind_compares_on_path_boundaries() {
+        let kind = |loc: &str| approval_kind("edit", &[loc.into()], "C:/work/proj");
+        assert_eq!(kind("C:/work/proj/src/a.rs"), ApprovalKind::WriteInProject);
+        assert_eq!(kind("C:\\work\\proj"), ApprovalKind::WriteInProject);
+        assert_eq!(kind("C:/work/proj-evil/a.rs"), ApprovalKind::WriteOutside);
     }
 
     #[test]

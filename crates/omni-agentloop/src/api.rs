@@ -6,6 +6,40 @@ use omni_core::{AgentEvent, TokenUsage};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct SseLines {
+    buffered: Vec<u8>,
+}
+
+impl SseLines {
+    fn push(&mut self, mut chunk: &[u8]) -> Result<Vec<Vec<u8>>, ApiError> {
+        let mut lines = Vec::new();
+        while !chunk.is_empty() {
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                self.append(&chunk[..=pos])?;
+                lines.push(std::mem::take(&mut self.buffered));
+                chunk = &chunk[pos + 1..];
+            } else {
+                self.append(chunk)?;
+                break;
+            }
+        }
+        Ok(lines)
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<(), ApiError> {
+        if self.buffered.len().saturating_add(bytes.len()) > MAX_SSE_LINE_BYTES {
+            return Err(ApiError::Network(format!(
+                "SSE line exceeds the {MAX_SSE_LINE_BYTES}-byte limit"
+            )));
+        }
+        self.buffered.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Completion {
     pub text: String,
@@ -81,13 +115,11 @@ pub async fn complete(
     }
 
     let mut out = Completion::default();
-    let mut buf: Vec<u8> = Vec::new();
+    let mut lines = SseLines::default();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| ApiError::Network(format!("stream interrupted: {e}")))?;
-        buf.extend_from_slice(&chunk);
-        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buf.drain(..=pos).collect();
+        for line in lines.push(&chunk)? {
             let line = String::from_utf8_lossy(&line);
             let Some(data) = line.trim().strip_prefix("data:") else {
                 continue; // comments, event names, keep-alives
@@ -155,9 +187,12 @@ pub fn apply_chunk(out: &mut Completion, v: &Value) -> Vec<AgentEvent> {
             }
             None => out.calls.len().saturating_sub(1),
         };
-        while out.calls.len() <= idx {
+        // Indexes come from the server: a gap may only open the next call,
+        // never allocate an arbitrary number of empty ones.
+        if idx >= out.calls.len() {
             out.calls.push(Call::default());
         }
+        let idx = idx.min(out.calls.len() - 1);
         let call = &mut out.calls[idx];
         if let Some(id) = id {
             call.id = id.into();
@@ -204,6 +239,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sse_lines_handle_fragmented_and_coalesced_chunks() {
+        let mut lines = SseLines::default();
+        let mut completed = Vec::new();
+        for byte in b"data: one\r\n" {
+            completed.extend(lines.push(&[*byte]).unwrap());
+        }
+        assert_eq!(completed, [b"data: one\r\n".to_vec()]);
+        let lines = lines.push(b"data: two\n\ndata: three\n").unwrap();
+        assert_eq!(
+            lines,
+            [
+                b"data: two\n".to_vec(),
+                b"\n".to_vec(),
+                b"data: three\n".to_vec()
+            ]
+        );
+    }
+
+    #[test]
+    fn sse_lines_enforce_their_size_limit_before_appending() {
+        let mut lines = SseLines::default();
+        assert!(
+            lines
+                .push(&vec![b'x'; MAX_SSE_LINE_BYTES - 1])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(lines.push(b"\n").unwrap()[0].len(), MAX_SSE_LINE_BYTES);
+
+        let error = lines.push(&vec![b'x'; MAX_SSE_LINE_BYTES + 1]).unwrap_err();
+        assert!(error.to_string().contains("SSE line exceeds"));
+    }
+
+    #[test]
     fn folds_chunks() {
         let mut c = Completion::default();
         for chunk in [
@@ -223,6 +292,17 @@ mod tests {
             (u.input_tokens, u.cache_read_tokens, u.output_tokens),
             (40, 60, 7)
         );
+    }
+
+    #[test]
+    fn huge_tool_call_index_opens_one_call() {
+        let mut c = Completion::default();
+        apply_chunk(
+            &mut c,
+            &json!({"choices":[{"delta":{"tool_calls":[{"index":4_000_000_000_u64,"id":"c1","function":{"name":"list_dir"}}]}}]}),
+        );
+        assert_eq!(c.calls.len(), 1);
+        assert_eq!(c.calls[0].name, "list_dir");
     }
 
     #[test]

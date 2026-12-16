@@ -19,6 +19,7 @@ omni-core.workspace = true
 omni-store.workspace = true
 omni-adapters.workspace = true
 omni-orchestrator.workspace = true
+omni-workspace.workspace = true
 omni-agentloop.workspace = true
 omni-pty.workspace = true
 keyring.workspace = true

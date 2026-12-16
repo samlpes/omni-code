@@ -1,0 +1,16 @@
+[package]
+name = "omni-workspace"
+description = "Per-task git worktrees for isolated agent execution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+omni-core.workspace = true
+serde.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

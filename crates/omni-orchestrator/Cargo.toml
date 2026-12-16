@@ -10,6 +10,7 @@ publish.workspace = true
 omni-core.workspace = true
 omni-store.workspace = true
 omni-adapters.workspace = true
+omni-workspace.workspace = true
 tokio.workspace = true
 serde.workspace = true
 thiserror.workspace = true

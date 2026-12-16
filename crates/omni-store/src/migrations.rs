@@ -61,6 +61,10 @@ const MIGRATIONS: &[&str] = &[
         created_at  TEXT NOT NULL
     );
     "#,
+    // 4: original commit for complete worktree review
+    r#"
+    ALTER TABLE tasks ADD COLUMN base_commit TEXT;
+    "#,
 ];
 
 pub fn run(conn: &mut Connection) -> rusqlite::Result<()> {

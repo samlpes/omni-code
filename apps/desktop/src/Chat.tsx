@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { applyBatch, ChatItem, ChatState, emptyChat, pendingApprovals, toolSummary } from "./chatState";
+import { Diff } from "./Diff";
 
 /** Live chat for one session: history + streaming + composer. */
 export function Chat(props: {
@@ -193,31 +194,6 @@ function ToolCard({ item }: { item: Extract<ChatItem, { kind: "tool" }> }) {
       {item.input != null && <pre className="tool-io">{JSON.stringify(item.input, null, 2)}</pre>}
       {item.result && <pre className={`tool-io ${item.result.isError ? "err" : ""}`}>{clip(item.result.output)}</pre>}
     </details>
-  );
-}
-
-function Diff({ text }: { text: string }) {
-  return (
-    <pre className="tool-io diff">
-      {clip(text)
-        .split("\n")
-        .map((line, i) => (
-          <div
-            key={i}
-            className={
-              line.startsWith("+") && !line.startsWith("+++")
-                ? "add"
-                : line.startsWith("-") && !line.startsWith("---")
-                  ? "del"
-                  : line.startsWith("@@")
-                    ? "hunk"
-                    : undefined
-            }
-          >
-            {line || " "}
-          </div>
-        ))}
-    </pre>
   );
 }
 

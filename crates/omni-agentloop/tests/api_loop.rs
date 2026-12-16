@@ -226,6 +226,26 @@ async fn shell_needs_approval_and_denial_is_reported() {
 }
 
 #[tokio::test]
+async fn oversized_sse_line_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = format!("data: {}\n\n", "x".repeat(1024 * 1024 + 1));
+    let m = mock(vec![(200, body)]).await;
+    let mut s = adapter(&m.url)
+        .start(SessionSpec {
+            cwd: dir.path().into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    s.input.send(AgentInput::Message("hi".into())).unwrap();
+    let evs = until_done(&mut s).await;
+    assert_eq!(kinds(&evs), ["started", "error", "done"]);
+    assert!(
+        matches!(&evs[1], AgentEvent::Error { message } if message.contains("SSE line exceeds"))
+    );
+}
+
+#[tokio::test]
 async fn rate_limit_is_reported() {
     let dir = tempfile::tempdir().unwrap();
     let m = mock(vec![(

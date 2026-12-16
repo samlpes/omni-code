@@ -170,6 +170,11 @@ input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); }
 .diff .add { color: #8fe3b0; background: #13281d; }
 .diff .del { color: #ffb3b3; background: #2d1717; }
 .diff .hunk { color: var(--accent); }
+.review { gap: 10px; }
+.review > .row { justify-content: space-between; flex: none; }
+.review h3 { margin: 0 0 4px; }
+.review-scroll { flex: 1; min-height: 0; overflow: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; }
+.review-scroll .diff { max-height: none; border: none; }
 
 .tab.term { display: flex; align-items: center; padding: 0; gap: 0; }
 .tab .tab-label { background: none; color: inherit; padding: 6px 4px 6px 12px; display: flex; align-items: center; gap: 6px; }

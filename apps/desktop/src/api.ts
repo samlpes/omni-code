@@ -28,6 +28,7 @@ export interface Task {
   provider: ProviderId | null;
   isolation: Isolation;
   status: TaskStatus;
+  base_commit: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -36,6 +37,13 @@ export interface AppInfo {
   version: string;
   db_path: string;
   schema_version: number;
+}
+
+export interface WorkspaceReview {
+  branch: string;
+  base_commit: string;
+  patch: string;
+  truncated: boolean;
 }
 
 export interface NewTask {
@@ -136,6 +144,7 @@ export const api = {
   removeProject: (id: string) => invoke<void>("remove_project", { id }),
   listTasks: (projectId: string) => invoke<Task[]>("list_tasks", { projectId }),
   createTask: (task: NewTask) => invoke<Task>("create_task", { task }),
+  reviewWorktree: (taskId: string) => invoke<WorkspaceReview>("review_worktree", { taskId }),
 
   detectProviders: () => invoke<Detection[]>("detect_providers"),
   listSessions: (taskId: string) => invoke<Session[]>("list_sessions", { taskId }),

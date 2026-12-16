@@ -9,6 +9,7 @@ use std::time::Duration;
 
 const MAX_OUTPUT: usize = 60_000;
 const MAX_READ_LINES: usize = 2_000;
+const MAX_READ_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_MATCHES: usize = 200;
 const MAX_LIST: usize = 500;
 
@@ -210,6 +211,76 @@ pub fn resolve(root: &Path, p: &str) -> Result<PathBuf, String> {
     }
 }
 
+fn check_confined(real_root: &Path, real_path: &Path, p: &str) -> Result<(), String> {
+    if real_path.starts_with(real_root) {
+        Ok(())
+    } else {
+        Err(format!("{p} is outside the project"))
+    }
+}
+
+fn resolve_existing(root: &Path, p: &str) -> Result<PathBuf, String> {
+    let path = resolve(root, p)?;
+    let real_root = root
+        .canonicalize()
+        .map_err(|e| format!("cannot access project root: {e}"))?;
+    let real_path = path
+        .canonicalize()
+        .map_err(|e| format!("cannot access {p}: {e}"))?;
+    check_confined(&real_root, &real_path, p)?;
+    Ok(path)
+}
+
+fn resolve_write(root: &Path, p: &str) -> Result<PathBuf, String> {
+    let path = resolve(root, p)?;
+    let real_root = root
+        .canonicalize()
+        .map_err(|e| format!("cannot access project root: {e}"))?;
+
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let real_path = path
+                .canonicalize()
+                .map_err(|e| format!("cannot access {p}: {e}"))?;
+            check_confined(&real_root, &real_path, p)?;
+            return Ok(path);
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("cannot access {p}: {e}"));
+        }
+        Err(_) => {}
+    }
+
+    let mut ancestor = path
+        .parent()
+        .ok_or_else(|| format!("cannot access {p}: missing parent"))?;
+    loop {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                ancestor = ancestor
+                    .parent()
+                    .ok_or_else(|| format!("cannot access {p}: missing parent"))?;
+            }
+            Err(e) => return Err(format!("cannot access {p}: {e}")),
+        }
+    }
+    let real_ancestor = ancestor
+        .canonicalize()
+        .map_err(|e| format!("cannot access {p}: {e}"))?;
+    check_confined(&real_root, &real_ancestor, p)?;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", rel(root, parent)))?;
+        let real_parent = parent
+            .canonicalize()
+            .map_err(|e| format!("cannot access {p}: {e}"))?;
+        check_confined(&real_root, &real_parent, p)?;
+    }
+    Ok(path)
+}
+
 fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root)
         .unwrap_or(p)
@@ -230,10 +301,22 @@ fn truncate(mut s: String) -> String {
 }
 
 fn read_file(args: &Value, root: &Path) -> Outcome {
-    let path = match resolve(root, args["path"].as_str().unwrap_or_default()) {
+    let path = match resolve_existing(root, args["path"].as_str().unwrap_or_default()) {
         Ok(p) => p,
         Err(e) => return Outcome::err(e),
     };
+    // Output is capped far below this anyway; don't load huge files to find out.
+    match std::fs::metadata(&path) {
+        Ok(m) if m.len() > MAX_READ_BYTES => {
+            return Outcome::err(format!(
+                "{} is {} bytes; read_file handles up to {MAX_READ_BYTES}. Use search or run_shell instead",
+                rel(root, &path),
+                m.len()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => return Outcome::err(format!("cannot read {}: {e}", rel(root, &path))),
+    }
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
         Err(e) => return Outcome::err(format!("cannot read {}: {e}", rel(root, &path))),
@@ -255,7 +338,7 @@ fn read_file(args: &Value, root: &Path) -> Outcome {
 }
 
 fn list_dir(args: &Value, root: &Path) -> Outcome {
-    let path = match resolve(root, args["path"].as_str().unwrap_or(".")) {
+    let path = match resolve_existing(root, args["path"].as_str().unwrap_or(".")) {
         Ok(p) => p,
         Err(e) => return Outcome::err(e),
     };
@@ -289,7 +372,7 @@ fn search(args: &Value, root: &Path) -> Outcome {
         Ok(r) => r,
         Err(e) => return Outcome::err(format!("invalid pattern: {e}")),
     };
-    let base = match resolve(root, args["path"].as_str().unwrap_or(".")) {
+    let base = match resolve_existing(root, args["path"].as_str().unwrap_or(".")) {
         Ok(p) => p,
         Err(e) => return Outcome::err(e),
     };
@@ -335,17 +418,12 @@ fn search(args: &Value, root: &Path) -> Outcome {
 }
 
 fn write_file(args: &Value, root: &Path) -> Outcome {
-    let path = match resolve(root, args["path"].as_str().unwrap_or_default()) {
+    let path = match resolve_write(root, args["path"].as_str().unwrap_or_default()) {
         Ok(p) => p,
         Err(e) => return Outcome::err(e),
     };
     let content = args["content"].as_str().unwrap_or_default();
     let old = std::fs::read_to_string(&path).unwrap_or_default();
-    if let Some(dir) = path.parent()
-        && let Err(e) = std::fs::create_dir_all(dir)
-    {
-        return Outcome::err(format!("cannot create {}: {e}", rel(root, dir)));
-    }
     match std::fs::write(&path, content) {
         Ok(()) => Outcome {
             edit: Some(file_edit(root, &path, &old, content)),
@@ -360,7 +438,7 @@ fn write_file(args: &Value, root: &Path) -> Outcome {
 }
 
 fn edit_file(args: &Value, root: &Path) -> Outcome {
-    let path = match resolve(root, args["path"].as_str().unwrap_or_default()) {
+    let path = match resolve_existing(root, args["path"].as_str().unwrap_or_default()) {
         Ok(p) => p,
         Err(e) => return Outcome::err(e),
     };
@@ -419,11 +497,16 @@ async fn run_shell(args: &Value, root: &Path) -> Outcome {
         return Outcome::err("command is empty");
     }
     let secs = args["timeout_secs"].as_u64().unwrap_or(120).clamp(1, 600);
-    let mut cmd = if cfg!(windows) {
+    // cmd.exe does its own parsing; MSVC-style argument quoting would turn
+    // `git commit -m "msg"` into literal `\"msg\"`, so pass the line verbatim.
+    #[cfg(windows)]
+    let mut cmd = {
         let mut c = tokio::process::Command::new("cmd");
-        c.arg("/C").arg(command);
+        c.arg("/C").raw_arg(command);
         c
-    } else {
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
         let mut c = tokio::process::Command::new("sh");
         c.arg("-c").arg(command);
         c
@@ -535,5 +618,56 @@ mod tests {
         assert!(missing.is_error);
         let sh = execute("run_shell", &json!({"command": "echo hi"}), root).await;
         assert!(!sh.is_error && sh.output.starts_with("hi"), "{}", sh.output);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_tools_reject_symlink_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = project.path();
+        std::fs::write(outside.path().join("secret.txt"), "outside").unwrap();
+        symlink(outside.path(), root.join("escape")).unwrap();
+
+        let calls = [
+            ("read_file", json!({"path": "escape/secret.txt"})),
+            ("list_dir", json!({"path": "escape"})),
+            ("search", json!({"pattern": "outside", "path": "escape"})),
+            (
+                "write_file",
+                json!({"path": "escape/new.txt", "content": "bad"}),
+            ),
+            (
+                "edit_file",
+                json!({"path": "escape/secret.txt", "old_text": "outside", "new_text": "bad"}),
+            ),
+        ];
+        for (name, args) in calls {
+            let result = execute(name, &args, root).await;
+            assert!(result.is_error, "{name} followed an escaping symlink");
+        }
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("secret.txt")).unwrap(),
+            "outside"
+        );
+        assert!(!outside.path().join("new.txt").exists());
+
+        symlink(outside.path().join("dangling.txt"), root.join("dangling")).unwrap();
+        let dangling = execute(
+            "write_file",
+            &json!({"path": "dangling", "content": "bad"}),
+            root,
+        )
+        .await;
+        assert!(dangling.is_error);
+        assert!(!outside.path().join("dangling.txt").exists());
+
+        std::fs::write(root.join("inside.txt"), "inside").unwrap();
+        symlink(root.join("inside.txt"), root.join("inside-link")).unwrap();
+        let internal = execute("read_file", &json!({"path": "inside-link"}), root).await;
+        assert!(!internal.is_error, "{}", internal.output);
+        assert_eq!(internal.output, "1\tinside");
     }
 }

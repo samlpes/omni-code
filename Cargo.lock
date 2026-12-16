@@ -2751,6 +2751,7 @@ dependencies = [
  "omni-orchestrator",
  "omni-pty",
  "omni-store",
+ "omni-workspace",
  "serde",
  "serde_json",
  "tauri",
@@ -2769,6 +2770,7 @@ dependencies = [
  "omni-adapters",
  "omni-core",
  "omni-store",
+ "omni-workspace",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
@@ -2795,6 +2797,17 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "omni-workspace"
+version = "0.1.0"
+dependencies = [
+ "omni-core",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

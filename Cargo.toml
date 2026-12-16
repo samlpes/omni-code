@@ -15,6 +15,7 @@ omni-adapters = { path = "crates/omni-adapters" }
 omni-agentloop = { path = "crates/omni-agentloop" }
 omni-pty = { path = "crates/omni-pty" }
 omni-orchestrator = { path = "crates/omni-orchestrator" }
+omni-workspace = { path = "crates/omni-workspace" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

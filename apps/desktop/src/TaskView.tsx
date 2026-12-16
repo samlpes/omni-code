@@ -12,6 +12,7 @@ import {
   TERMINAL_PRESETS,
 } from "./api";
 import { Chat } from "./Chat";
+import { Review } from "./Review";
 // xterm.js is large; load it only when a terminal is opened.
 const TerminalPane = lazy(() => import("./Terminal").then((m) => ({ default: m.TerminalPane })));
 
@@ -19,10 +20,11 @@ interface Term {
   key: string;
   preset: string;
   label: string;
+  cwd: string;
   exited: boolean;
 }
 
-type Tab = { kind: "session"; id: string } | { kind: "term"; key: string } | { kind: "launcher" };
+type Tab = { kind: "session"; id: string } | { kind: "term"; key: string } | { kind: "review" } | { kind: "launcher" };
 
 /** A task: its sessions and terminals (one tab each), a launcher, and the active pane. */
 export function TaskView(props: {
@@ -67,7 +69,13 @@ export function TaskView(props: {
   const openTerminal = (preset: string) => {
     const key = `t${Date.now()}`;
     const label = TERMINAL_PRESETS.find((p) => p.value === preset)?.label ?? preset;
-    setTerms((ts) => [...ts, { key, preset, label, exited: false }]);
+    // Worktree tasks work in their own checkout, created by the first session.
+    const termCwd = task.isolation === "worktree" ? sessions[sessions.length - 1]?.cwd : cwd;
+    if (!termCwd) {
+      onError("Start a session first: this task's git worktree is created by its first session.");
+      return;
+    }
+    setTerms((ts) => [...ts, { key, preset, label, cwd: termCwd, exited: false }]);
     setTab({ kind: "term", key });
   };
 
@@ -109,6 +117,14 @@ export function TaskView(props: {
             </button>
           </span>
         ))}
+        {task.isolation === "worktree" && (
+          <button
+            className={`tab ${tab.kind === "review" ? "active" : ""}`}
+            onClick={() => setTab({ kind: "review" })}
+          >
+            Changes
+          </button>
+        )}
         <button
           className={`tab add ${tab.kind === "launcher" ? "active" : ""}`}
           onClick={() => setTab({ kind: "launcher" })}
@@ -126,7 +142,7 @@ export function TaskView(props: {
           </div>
           <Suspense fallback={<div className="muted small">Loading terminal…</div>}>
             <TerminalPane
-              cwd={cwd}
+              cwd={t.cwd}
               preset={t.preset}
               onExit={() => setTerms((ts) => ts.map((x) => (x.key === t.key ? { ...x, exited: true } : x)))}
             />
@@ -147,6 +163,7 @@ export function TaskView(props: {
         />
       )}
       {tab.kind === "session" && <Chat key={tab.id} sessionId={tab.id} onError={onError} onSettled={settled} />}
+      {tab.kind === "review" && <Review taskId={task.id} />}
     </div>
   );
 }

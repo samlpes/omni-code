@@ -17,22 +17,45 @@ fn fake_claude(dir: &Path) -> std::path::PathBuf {
         .canonicalize()
         .unwrap();
     let args_log = dir.join("args.log");
+    let cwd_log = dir.join("cwd.log");
     let script = dir.join("claude");
     std::fs::write(
         &script,
         format!(
             "#!/bin/sh\n\
              echo \"$@\" >> '{log}'\n\
+             echo \"$PWD\" >> '{cwd}'\n\
              while IFS= read -r line; do\n\
                case \"$line\" in *'\"type\":\"user\"'*) cat '{fx}' ;; esac\n\
              done\n",
             log = args_log.display(),
+            cwd = cwd_log.display(),
             fx = fixture.display()
         ),
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     script
+}
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?} failed");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn init_repo(repo: &Path) {
+    git(repo, &["init", "--quiet"]);
+    git(repo, &["config", "user.name", "Omni Test"]);
+    git(repo, &["config", "user.email", "omni@example.invalid"]);
+    std::fs::write(repo.join("tracked.txt"), "from HEAD\n").unwrap();
+    git(repo, &["add", "tracked.txt"]);
+    git(repo, &["commit", "--quiet", "-m", "initial"]);
 }
 
 async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
@@ -66,19 +89,6 @@ async fn start_stream_persist_stop_resume() {
             Isolation::InPlace,
         )
         .unwrap();
-
-    // worktree isolation is rejected until M3
-    let wt = store
-        .create_task(project.id, "wt", "x", None, Isolation::Worktree)
-        .unwrap();
-    assert!(
-        mgr.start(StartRequest {
-            task_id: wt.id,
-            ..Default::default()
-        })
-        .await
-        .is_err()
-    );
 
     let session = mgr
         .start(StartRequest {
@@ -168,6 +178,72 @@ async fn start_stream_persist_stop_resume() {
 
     mgr.stop_all();
     wait_until("final exit", || !mgr.is_live(session.id)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worktree_session_runs_in_task_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = fake_claude(dir.path());
+    init_repo(dir.path());
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let adapter: Arc<dyn AgentAdapter> = Arc::new(ClaudeAdapter::with_binary(&script));
+    let mgr = SessionManager::new(store.clone(), vec![adapter]);
+    let project = store.add_project("p", dir.path()).unwrap();
+    let task = store
+        .create_task(
+            project.id,
+            "isolated",
+            "work here",
+            None,
+            Isolation::Worktree,
+        )
+        .unwrap();
+
+    let session = mgr
+        .start(StartRequest {
+            task_id: task.id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let expected = dir
+        .path()
+        .join(".omni")
+        .join("worktrees")
+        .join(task.id.to_string())
+        .canonicalize()
+        .unwrap();
+    assert_eq!(session.cwd, expected);
+    assert_eq!(store.get_session(session.id).unwrap().cwd, expected);
+    assert_eq!(
+        store.get_task(task.id).unwrap().base_commit,
+        Some(git(dir.path(), &["rev-parse", "HEAD"]).trim().to_owned())
+    );
+    assert_eq!(
+        std::fs::read_to_string(expected.join("tracked.txt")).unwrap(),
+        "from HEAD\n"
+    );
+    assert_eq!(
+        git(&expected, &["symbolic-ref", "--short", "HEAD"]).trim(),
+        format!("omni/{}", task.id)
+    );
+    wait_until("worktree turn", || {
+        store
+            .list_events(session.id)
+            .unwrap()
+            .iter()
+            .any(|(_, e)| matches!(e, AgentEvent::Done { .. }))
+    })
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("cwd.log"))
+            .unwrap()
+            .trim(),
+        expected.to_string_lossy()
+    );
+
+    mgr.stop_all();
+    wait_until("worktree exit", || !mgr.is_live(session.id)).await;
 }
 
 #[tokio::test]

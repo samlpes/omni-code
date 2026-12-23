@@ -53,7 +53,14 @@ mod imp {
         }
 
         pub fn kill(&self) {
-            self.signal(libc::SIGKILL);
+            // A process forked while the signal is being delivered can miss
+            // it, so repeat until the group is gone (or only zombies are left).
+            for _ in 0..5 {
+                if !self.signal(libc::SIGKILL) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
 
         pub fn is_alive(&self) -> bool {

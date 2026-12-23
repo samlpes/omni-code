@@ -15,7 +15,10 @@ mod parser;
 pub use parser::CodexParser;
 
 use crate::process::{self, EVENT_BUFFER, Proc, exit_error};
-use crate::{AdapterError, AgentAdapter, AgentInput, AgentSession, Detection, SessionSpec};
+use crate::{
+    AdapterError, AgentAdapter, AgentInput, AgentSession, Detection, SessionSpec, TOKEN_ENV,
+    TOOL_SERVER,
+};
 use async_trait::async_trait;
 use omni_core::{AgentEvent, ProviderId};
 use omni_policy::Preset;
@@ -71,6 +74,17 @@ pub fn args(spec: &SessionSpec, thread: Option<&str>) -> Vec<String> {
         && !m.is_empty()
     {
         a.extend(["--sandbox".into(), sandbox(m).into()]);
+    }
+    if let Some(tools) = &spec.tools {
+        // Exec mode cannot ask; the server itself enforces the policy.
+        for (key, value) in [
+            ("url", tools.url.as_str()),
+            ("bearer_token_env_var", TOKEN_ENV),
+            ("default_tools_approval_mode", "approve"),
+        ] {
+            let setting = format!("mcp_servers.{TOOL_SERVER}.{key}=\"{value}\"");
+            a.extend(["-c".into(), setting]);
+        }
     }
     if let Some(t) = thread {
         a.extend(["resume".into(), t.into()]);
@@ -158,7 +172,7 @@ async fn drive(
         {
             parser.begin_turn();
             let a = args(&spec, parser.thread_id());
-            match process::spawn(&binary, &a, &spec.cwd) {
+            match process::spawn(&binary, &a, &spec) {
                 Ok((proc, mut stdin)) => {
                     let _ = stdin.write_all(text.as_bytes()).await;
                     drop(stdin); // EOF ends the prompt
@@ -231,6 +245,21 @@ async fn drive(
 mod tests {
     use super::*;
     use omni_core::SessionOptions;
+
+    #[test]
+    fn offers_our_tools_without_showing_the_token() {
+        let spec = SessionSpec {
+            tools: Some(crate::ToolServer {
+                url: "http://127.0.0.1:1/mcp".into(),
+                token: "secret".into(),
+            }),
+            ..Default::default()
+        };
+        let a = args(&spec, Some("t")).join(" ");
+        assert!(a.contains(r#"-c mcp_servers.omni-code.url="http://127.0.0.1:1/mcp" -c"#));
+        assert!(a.contains("OMNI_MCP_TOKEN") && !a.contains("secret"));
+        assert!(a.ends_with(" resume t -"));
+    }
 
     #[test]
     fn builds_args() {

@@ -172,7 +172,8 @@ async fn start_stream_persist_stop_resume() {
     let args = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
     let runs: Vec<_> = args.lines().collect();
     assert_eq!(runs.len(), 2, "one process per launch: {args}");
-    assert!(runs[0].contains("--model haiku --permission-prompt-tool stdio"));
+    assert!(runs[0].contains("--model haiku --mcp-config {\"mcpServers\":{\"omni-code\":"));
+    assert!(runs[0].contains("}}} --permission-prompt-tool stdio"));
     assert!(!runs[0].contains("--resume"));
     assert!(runs[1].ends_with("--resume 81e4cbd0-ffe5-4a98-a79d-507574bce376"));
 

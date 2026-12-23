@@ -21,4 +21,6 @@ regex.workspace = true
 ignore.workspace = true
 
 [dev-dependencies]
+omni-memory.workspace = true
+omni-store.workspace = true
 tempfile.workspace = true

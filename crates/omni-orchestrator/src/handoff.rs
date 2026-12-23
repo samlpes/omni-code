@@ -4,10 +4,12 @@ use omni_core::{AgentEvent, Task};
 use std::collections::VecDeque;
 
 const START: &str = "You are taking over this task from another AI agent";
+const FILES: &str = "\n\n## Files changed so far\n";
 const TALK: &str = "\n\n## What happened so far (oldest parts may be missing)\n";
 const END: &str = "\n\n## Now\n";
 const MAX_TALK: usize = 12_000;
 const MAX_ENTRY: usize = 2_000;
+const MAX_FILES: usize = 100;
 
 /// Describes the task and what `events`, the other agent's session, did.
 pub fn message(task: &Task, from: &str, events: &[AgentEvent]) -> String {
@@ -22,12 +24,44 @@ pub fn message(task: &Task, from: &str, events: &[AgentEvent]) -> String {
     } else {
         talk
     };
+    let files = files(events);
+    let files = if files.is_empty() {
+        String::new()
+    } else {
+        format!("{FILES}{}", files.join("\n"))
+    };
     format!(
         "{START} ({from}), which had to stop. Its file changes are already in this folder.\
-         \n\n## Task\n{task_text}{TALK}{talk}{END}\
+         \n\n## Task\n{task_text}{files}{TALK}{talk}{END}\
          Look at the current state of the files first, then finish what is still open. \
          Do not redo finished work."
     )
+}
+
+/// Every file the task's agents reported as changed, in order.
+fn files(events: &[AgentEvent]) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    let mut add = |path: &str| {
+        let line = format!("- {path}");
+        if files.len() < MAX_FILES && !files.contains(&line) {
+            files.push(line);
+        }
+    };
+    for e in events {
+        match e {
+            AgentEvent::FileEdit { path, .. } => add(path),
+            AgentEvent::User { text } if text.starts_with(START) => {
+                let before = text.split_once(TALK).map_or("", |(b, _)| b);
+                let listed = before.rsplit_once(FILES).map_or("", |(_, l)| l);
+                listed
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("- "))
+                    .for_each(&mut add);
+            }
+            _ => {}
+        }
+    }
+    files
 }
 
 fn talk(events: &[AgentEvent], prompt: &str, title: &str) -> String {
@@ -122,6 +156,10 @@ mod tests {
                 name: "Write".into(),
                 input: serde_json::json!({"file_path": "a.txt", "content": "long"}),
             },
+            AgentEvent::FileEdit {
+                path: "a.txt".into(),
+                diff: None,
+            },
             text("Created a.txt"),
             user("Now in French"),
         ];
@@ -129,13 +167,16 @@ mod tests {
         assert_eq!(first.matches("Add a greeting").count(), 1);
         assert!(first.contains("(Claude Code)"));
         assert!(
-            first.contains("Used Write a.txt\nAgent: Created a.txt\nUser: Now in French"),
+            first.contains(
+                "Used Write a.txt\nEdited a.txt\nAgent: Created a.txt\nUser: Now in French"
+            ),
             "{first}"
         );
 
         // A second takeover keeps the whole story without nesting.
         let second = message(&task(), "Kimi", &[user(&first), text("Bonjour")]);
         assert_eq!(second.matches(START).count(), 1);
+        assert!(second.contains("## Files changed so far\n- a.txt\n\n"));
         assert_eq!(second.matches("Add a greeting").count(), 1);
         assert!(
             second.contains("User: Now in French\nAgent: Bonjour\n\n## Now"),

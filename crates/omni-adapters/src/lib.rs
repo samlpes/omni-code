@@ -11,7 +11,7 @@ mod process;
 pub use bin::{detect_binary, locate_binary};
 
 use async_trait::async_trait;
-use omni_core::{AgentEvent, ProviderId, SessionOptions};
+use omni_core::{AgentEvent, ApprovalKind, ProviderId, SessionOptions};
 use serde::Serialize;
 use std::path::PathBuf;
 use tokio::sync::mpsc;
@@ -29,6 +29,43 @@ pub struct SessionSpec {
     /// keeps no server-side conversation (HTTP APIs) rebuild context from it;
     /// CLI adapters ignore it.
     pub history: Vec<AgentEvent>,
+    /// Our own tools (the project's notes) for this session.
+    pub tools: Option<ToolServer>,
+}
+
+/// An MCP server on this computer.
+#[derive(Clone)]
+pub struct ToolServer {
+    pub url: String,
+    pub token: String,
+}
+
+/// What agents call our [`ToolServer`], and with it the prefix of its tools.
+pub const TOOL_SERVER: &str = "omni-code";
+/// Carries the token to CLIs: arguments are visible to other programs.
+pub(crate) const TOKEN_ENV: &str = "OMNI_MCP_TOKEN";
+
+// The token must not end up in logs.
+impl std::fmt::Debug for ToolServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ToolServer({})", self.url)
+    }
+}
+
+/// The permission category and summary of a call to one of our own tools.
+pub(crate) fn own_tool(name: &str, input: &serde_json::Value) -> Option<(ApprovalKind, String)> {
+    let tool = name
+        .strip_prefix("mcp__")?
+        .strip_prefix(TOOL_SERVER)?
+        .strip_prefix("__")?;
+    match tool {
+        "memory_search" => Some((ApprovalKind::Read, "Search the project's notes".into())),
+        "memory_save" => {
+            let text = input["text"].as_str().unwrap_or_default();
+            Some((ApprovalKind::Memory, format!("Save a note: {text}")))
+        }
+        _ => None,
+    }
 }
 
 /// Input sent to a running agent.

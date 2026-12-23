@@ -1,4 +1,5 @@
 mod commands;
+mod notes;
 mod providers;
 mod sessions;
 mod terminal;
@@ -83,6 +84,10 @@ pub fn run() {
             usage::save_routing,
             usage::alternatives,
             usage::continue_with,
+            notes::list_notes,
+            notes::add_note,
+            notes::edit_note,
+            notes::delete_note,
             providers::list_endpoints,
             providers::save_endpoint,
             providers::remove_endpoint,

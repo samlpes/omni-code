@@ -10,7 +10,10 @@ mod permission;
 pub use parser::ClaudeParser;
 
 use crate::process::{self, Out, Protocol};
-use crate::{AdapterError, AgentAdapter, AgentInput, AgentSession, Detection, SessionSpec};
+use crate::{
+    AdapterError, AgentAdapter, AgentInput, AgentSession, Detection, SessionSpec, TOKEN_ENV,
+    TOOL_SERVER,
+};
 use async_trait::async_trait;
 use omni_core::{AgentEvent, ProviderId};
 use omni_policy::Preset;
@@ -65,6 +68,13 @@ pub fn args(spec: &SessionSpec) -> Vec<String> {
     .into();
     if let Some(m) = spec.model.as_deref().filter(|m| !m.is_empty()) {
         a.extend(["--model".into(), m.into()]);
+    }
+    if let Some(tools) = &spec.tools {
+        // Claude itself fills in the token from its environment.
+        let auth = format!("Bearer ${{{TOKEN_ENV}}}");
+        let server = json!({"type": "http", "url": tools.url, "headers": {"Authorization": auth}});
+        let config = json!({"mcpServers": {TOOL_SERVER: server}});
+        a.extend(["--mcp-config".into(), config.to_string()]);
     }
     // Claude asks for whatever its mode and the user's own Claude settings do
     // not already allow; the questions arrive as `can_use_tool` requests.
@@ -224,7 +234,7 @@ impl AgentAdapter for ClaudeAdapter {
         process::run(
             &self.binary,
             &args(&spec),
-            &spec.cwd,
+            &spec,
             ClaudeProtocol::new(spec.cwd.clone()),
         )
     }
@@ -234,6 +244,42 @@ impl AgentAdapter for ClaudeAdapter {
 mod tests {
     use super::*;
     use omni_core::{ApprovalKind, SessionOptions};
+
+    #[test]
+    fn offers_our_tools_without_showing_the_token() {
+        let tools = Some(crate::ToolServer {
+            url: "http://127.0.0.1:1/mcp".into(),
+            token: "secret".into(),
+        });
+        let spec = SessionSpec {
+            tools,
+            ..Default::default()
+        };
+        let a = args(&spec);
+        let i = a.iter().position(|a| a == "--mcp-config").unwrap();
+        assert!(
+            a[i + 2].starts_with("--"),
+            "the option takes several values"
+        );
+        let config: Value = serde_json::from_str(&a[i + 1]).unwrap();
+        let server = &config["mcpServers"]["omni-code"];
+        assert_eq!(server["url"], "http://127.0.0.1:1/mcp");
+        let auth = &server["headers"]["Authorization"];
+        assert_eq!(auth, "Bearer ${OMNI_MCP_TOKEN}");
+        assert!(!format!("{a:?} {spec:?}").contains("secret"));
+
+        let kind = |tool: &str| {
+            let r = json!({"tool_name": tool, "input": {"text": "x"}});
+            match permission::request("1".into(), &r, Path::new("/p")) {
+                AgentEvent::ApprovalRequest { kind, .. } => kind,
+                e => panic!("{e:?}"),
+            }
+        };
+        assert_eq!(kind("mcp__omni-code__memory_save"), ApprovalKind::Memory);
+        assert_eq!(kind("mcp__omni-code__memory_search"), ApprovalKind::Read);
+        assert_eq!(kind("mcp__omni-code__other"), ApprovalKind::Other);
+        assert_eq!(kind("mcp__else__memory_save"), ApprovalKind::Other);
+    }
 
     #[test]
     fn builds_args() {

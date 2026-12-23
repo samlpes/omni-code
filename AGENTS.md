@@ -6,7 +6,7 @@ Omni-Code is a cross-platform desktop workbench for running Claude Code, Codex, 
 
 Milestones M0 (scaffold) and M1 (Claude Code streaming chat) are implemented. The UI supports projects, tasks, multiple sessions per task, provider detection, live Claude chat, queued follow-ups, interruption, stopping/resuming conversations, tool-call rendering, and token/cost display. Worktree tasks run in dedicated per-task Git worktrees and have a Changes review tab with clean-only merge; changes can be saved, merged, discarded and cleaned up in the app.
 
-M2 provider support is integrated across the desktop shell and React frontend: Claude, Codex, shared ACP (Gemini/Kimi), configured OpenAI-compatible API adapters, endpoint/keyring settings, and unmanaged PTY terminals are available. M3 adds the unified permission policy and approvals inbox. Memory, and advanced orchestration remain roadmap work.
+M2 provider support is integrated across the desktop shell and React frontend: Claude, Codex, shared ACP (Gemini/Kimi), configured OpenAI-compatible API adapters, endpoint/keyring settings, and unmanaged PTY terminals are available. M3 adds the unified permission policy and approvals inbox. Memory, and advanced orchestration remain roadmap work. M4 adds usage, limits, automatic provider choice and handing tasks over; M5 adds project memory and the MCP server.
 
 The stack is Rust 2024 with Tokio, Tauri v2, React 19, TypeScript, and Vite. SQLite is embedded through `rusqlite` (bundled SQLite), and serde defines the IPC/persistence formats.
 
@@ -21,6 +21,7 @@ crates/omni-adapters/              AgentAdapter contract and CLI protocol adapte
 crates/omni-agentloop/             OpenAI-compatible API loop and built-in tools
 crates/omni-policy/                Permission presets, project policy, and evaluation
 crates/omni-process/               Whole-process-tree spawn and kill
+crates/omni-memory/                Shared project notes and the local MCP server
 crates/omni-usage/                 Quota, limits, and routing settings
 crates/omni-pty/                   Raw unmanaged pseudo-terminal sessions
 crates/omni-workspace/             Per-task Git worktree creation, review, and safe merge
@@ -33,6 +34,7 @@ apps/desktop/
   src/Review.tsx                   Changes tab: save, merge, discard, clean up
   src/Approvals.tsx                Approvals inbox
   src/Permissions.tsx              Project permission editor
+  src/Memory.tsx                   Project memory: list, add, edit, delete notes
   src/Usage.tsx                    Usage totals and limits
   src/RoutingForm.tsx              Project agent order, limit behavior, rules
   src/LimitCard.tsx                Offers other agents after a limit
@@ -121,6 +123,11 @@ The Cargo workspace uses resolver 3 and includes `crates/*` plus `apps/desktop/s
 
 - `Preset` (`ask`, `auto_edit`, `read_only`, `full_auto`), `Decision` (`allow`/`ask`/`deny`) and `ProjectPolicy` (preset for new sessions, per-`ApprovalKind` overrides, allowed commands). `decide` gives the answer; allowed commands never match a line with shell chaining or substitution. Writes to `.git`, `.omni` and agent config folders count as `Other`, so auto-edit still asks. Policies live in SQLite (`policies` table), never in the project, so an agent can't grant itself permissions.
 
+### `omni-memory`
+
+- Shared notes of a project (`Note`: decision or fact; SQLite only, never project files). `briefing` puts them in front of the first message of every agent run (the event log keeps only the user's message; CLI commands starting with `/` are left alone). `Server` is a hand-written stateless MCP server (streamable HTTP, plain JSON replies, 127.0.0.1, random port) with the tools `memory_search` and `memory_save`. Each run gets a `Grant`: a token tied to its project, task, provider and preset, revoked when the run ends. Notes are written by agents and read by others, so they are always presented as background, one line each, and never affect permissions. `ApprovalKind::Memory` is allowed by every preset; a project can deny it, which the server enforces itself because not every agent asks. Agents can replace each other's notes but not those the user wrote or edited (`author` is NULL).
+- `SessionSpec.tools` hands the MCP server to every agent: Claude by `--mcp-config`, Codex by `-c mcp_servers.omni-code.*`, ACP agents by `mcpServers` (if they support HTTP), API models through `omni-agentloop/src/remote.rs`. The token goes through `OMNI_MCP_TOKEN` or stdin, never through arguments. `own_tool` recognizes requests for these tools.
+
 ### `omni-usage`
 
 - `ProviderState` (quota windows, current `Limit`), `ProviderUsage` totals and `Routing` (provider order, `on_limit` = `ask`/`switch`, keyword rules; JSON per project in SQLite). `ProviderState::at(now)` expires windows and limits; a limit without a known end lasts 15 minutes. API endpoints are only in `order` if the user added them, because they cost money.
@@ -140,7 +147,7 @@ The Cargo workspace uses resolver 3 and includes `crates/*` plus `apps/desktop/s
 ### `omni-store`
 
 - Migrations are SQL strings in `src/migrations.rs`, tracked with `PRAGMA user_version` and applied transactionally. Append migrations; never edit a shipped migration.
-- Schema 1 creates `projects`, `tasks`, `sessions`, and `events`; schema 2 adds JSON-encoded session launch options; schema 3 adds OpenAI-compatible endpoint metadata (never API keys); schema 4 adds nullable task worktree base commits; schema 5 adds nullable original target branches; schema 6 adds per-project permission policies; schema 7 adds `usage_log`, `provider_state` and per-project `routing`.
+- Schema 1 creates `projects`, `tasks`, `sessions`, and `events`; schema 2 adds JSON-encoded session launch options; schema 3 adds OpenAI-compatible endpoint metadata (never API keys); schema 4 adds nullable task worktree base commits; schema 5 adds nullable original target branches; schema 6 adds per-project permission policies; schema 7 adds `usage_log`, `provider_state` and per-project `routing`; schema 8 adds `notes`.
 - `append_event` returns a zero-based per-session sequence number and asserts that deltas are not persisted. `list_events` returns `(seq, event)` pairs.
 - Timestamps are UTC RFC 3339 strings with microsecond precision. IDs, enum values, paths, options, and event payloads use text/JSON columns.
 - Row-mapping closures extract raw optional strings; parsing happens outside the rusqlite closure so malformed values become `StoreError` values.
@@ -244,7 +251,7 @@ This applies only to communication. Code, code comments, commit messages, and te
 
 ## Planned architecture and invariants
 
-The remaining roadmap is M5 project memory, handoff packets, and built-in MCP server → M6 lead-agent delegation and parallel race/compare → M7 packaging.
+The remaining roadmap is M6 lead-agent delegation and parallel race/compare → M7 packaging.
 
 When implementing roadmap items:
 

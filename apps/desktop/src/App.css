@@ -229,3 +229,11 @@ input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); }
 .agent-order button { margin-left: 6px; }
 .permissions h4 { margin: 6px 0 0; }
 .add-rule { align-self: flex-start; }
+
+/* ---- M5: project memory ---- */
+.notes { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.notes > li { border-top: 1px solid var(--border); padding-top: 10px; }
+.note-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.note-foot { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
+.note-foot span { flex: 1; }
+.note-form { display: flex; flex-direction: column; gap: 8px; }

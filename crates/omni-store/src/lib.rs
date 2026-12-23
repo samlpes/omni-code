@@ -5,6 +5,7 @@
 //! writer connection plus a read pool.
 
 mod migrations;
+mod notes;
 mod usage;
 
 use chrono::{DateTime, Utc};

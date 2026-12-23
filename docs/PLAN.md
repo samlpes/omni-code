@@ -52,7 +52,7 @@ omni-code/
     omni-policy/             # permission policy model + evaluation + per-adapter mapping
     omni-usage/              # token/cost accounting, rolling quota windows, rate-limit detection
     omni-store/              # SQLite (rusqlite + r2d2 or sqlx), migrations, event log
-    omni-memory/             # project knowledge store, handoff packet builder, MCP server (rmcp)
+    omni-memory/             # project knowledge store, MCP server (hand-written on hyper)
   apps/
     desktop/
       src-tauri/             # Tauri v2 shell: commands, Channels, tray, window state
@@ -92,7 +92,7 @@ omni-code/
 
 **6. Usage & quota.** Each `Usage` event is stored per provider/account. Quota windows come from what the provider reports (Claude: 5h and weekly), combined with hard signals from rate-limit errors and messages. Router fallback is driven by `omni-usage::availability(provider)`. Dashboard: spend, tokens and window status per provider.
 
-**7. Memory & handoffs.** SQLite tables for tasks, decisions, plans and notes, plus optional `.omni/memory/*.md` that you can edit. On handoff, `omni-memory` builds a compact packet (goal, plan, decisions, relevant files, previous agent's summary) and injects it as the first message. The MCP server (`rmcp`, stdio and local HTTP) exposes `memory.search`, `memory.write`, `task.*` and the approval tool to every MCP-capable CLI.
+**7. Memory & handoffs.** Decisions and facts per project in SQLite, edited in the app (not in project files, which any agent could change). On handoff, the orchestrator builds a compact packet (goal, plan, decisions, relevant files, previous agent's summary) and injects it as the first message. The MCP server (local HTTP, one token per session) exposes `memory_search` and `memory_save` to every MCP-capable CLI; `task.*` follows with M6. It is written by hand because two stateless tools did not justify `rmcp` and its dependencies.
 
 **8. Performance.** Rust handles all heavy work (process I/O, parsing, git, DB). The UI gets events through Tauri v2 `ipc::Channel` (not global emit), coalesced per animation frame. Long transcripts are virtualized with TanStack Virtual. Targets: cold start < 1s, idle engine RAM < 50 MB, 10+ concurrent sessions without UI jank.
 
@@ -104,7 +104,7 @@ omni-code/
 3. **M2 All MVP providers**: Codex, ACP/Gemini, OpenAI-compatible + agent loop, PTY fallback pane, provider settings and detection screen.
 4. **M3 Workspace & policy**: in-place/worktree choice, diff review and merge, policy engine, approvals inbox, adapter mappings. **Done.**
 5. **M4 Usage & routing**: usage capture, quota windows, dashboard, rule-based routing with automatic fallback. **Done**, with keyword rules, and asking before a switch by default.
-6. **M5 Memory & MCP**: project memory, handoff packets, built-in MCP server wired into Claude, Codex and Gemini sessions.
+6. **M5 Memory & MCP**: project memory, handoff packets, built-in MCP server wired into Claude, Codex, ACP and API sessions. **Done**; Codex and Gemini not yet tried live.
 7. **M6 Advanced orchestration**: lead-agent delegation, then parallel race and compare with optional judge.
 8. **M7 Packaging**: Tauri bundles (msi/dmg/AppImage+deb), auto-updater (optional), settings import/export.
 

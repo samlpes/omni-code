@@ -267,3 +267,44 @@ async fn rate_limit_is_reported() {
         matches!(&evs[2], AgentEvent::Error { message } if message.contains("Rate limit reached"))
     );
 }
+
+#[tokio::test]
+async fn uses_the_project_notes() {
+    let store = Arc::new(omni_store::Store::open_in_memory().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let project = store.add_project("p", dir.path()).unwrap().id;
+    let task = store
+        .create_task(project, "t", "", None, Default::default())
+        .unwrap()
+        .id;
+    let server = omni_memory::Server::start(store.clone()).await.unwrap();
+    let grant = server.grant(omni_memory::Scope {
+        project,
+        task,
+        provider: omni_core::ProviderId::OpenAiCompat("mock".into()),
+        preset: Default::default(),
+    });
+    let args = r#"{"kind":"fact","text":"Uses tabs"}"#;
+    let call = json!({"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "id": "c1", "function": {"name": "memory_save", "arguments": args}}]}}]});
+    let text = json!({"choices": [{"delta": {"content": "ok"}}]});
+    let m = mock(vec![sse(&[call]), sse(&[text])]).await;
+    let spec = SessionSpec {
+        cwd: dir.path().into(),
+        tools: Some(omni_adapters::ToolServer {
+            url: grant.url.clone(),
+            token: grant.token.clone(),
+        }),
+        ..Default::default()
+    };
+    let mut s = adapter(&m.url).start(spec).await.unwrap();
+    s.input.send(AgentInput::Message("hi".into())).unwrap();
+    let evs = until_done(&mut s).await;
+    assert!(evs.iter().any(
+        |e| matches!(e, AgentEvent::ToolResult { output, is_error: false, .. } if output == "Saved.")
+    ));
+    assert_eq!(store.list_notes(project).unwrap()[0].text, "Uses tabs");
+    let bodies = m.bodies.lock().unwrap();
+    let tools = bodies[0]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["function"]["name"] == "memory_save"));
+}

@@ -7,7 +7,7 @@
 //! machines they are unit-tested by feeding recorded lines, without processes.
 
 use crate::bin::command;
-use crate::{AdapterError, AgentInput, AgentSession};
+use crate::{AdapterError, AgentInput, AgentSession, SessionSpec, TOKEN_ENV};
 use omni_core::AgentEvent;
 use omni_process::Tree;
 use std::path::{Path, PathBuf};
@@ -66,11 +66,14 @@ pub(crate) struct Proc {
 pub(crate) fn spawn(
     program: &Path,
     args: &[String],
-    cwd: &Path,
+    spec: &SessionSpec,
 ) -> Result<(Proc, ChildStdin), AdapterError> {
     let mut cmd = command(program);
+    if let Some(tools) = &spec.tools {
+        cmd.env(TOKEN_ENV, &tools.token);
+    }
     cmd.args(args)
-        .current_dir(cwd)
+        .current_dir(&spec.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -193,10 +196,10 @@ pub(crate) fn exit_error(
 pub(crate) fn run<P: Protocol>(
     program: &Path,
     args: &[String],
-    cwd: &Path,
+    spec: &SessionSpec,
     mut protocol: P,
 ) -> Result<AgentSession, AdapterError> {
-    let (mut proc, mut stdin) = spawn(program, args, cwd)?;
+    let (mut proc, mut stdin) = spawn(program, args, spec)?;
     let (events_tx, events_rx) = mpsc::channel(EVENT_BUFFER);
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<AgentInput>();
 
@@ -304,7 +307,11 @@ mod tests {
 
     fn sh(script: &str) -> AgentSession {
         let args = ["-c".to_string(), script.to_string()];
-        run(Path::new("sh"), &args, &std::env::temp_dir(), Echo).unwrap()
+        let spec = SessionSpec {
+            cwd: std::env::temp_dir(),
+            ..Default::default()
+        };
+        run(Path::new("sh"), &args, &spec, Echo).unwrap()
     }
 
     async fn next(s: &mut AgentSession) -> Option<AgentEvent> {

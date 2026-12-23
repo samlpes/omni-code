@@ -31,6 +31,18 @@ describe("applyBatch", () => {
     expect(pendingApprovals(s)).toBe(0);
   });
 
+  it("offers a way on after a limit until someone continues", () => {
+    const limit = env(1, { type: "rate_limit", message: "limit", resets_at: null });
+    const done = env(2, { type: "done", summary: null });
+    const s = applyBatch(emptyChat(), { reset: true, events: [env(0, { type: "user", text: "go" }), limit, done] });
+    expect(s.limit).toEqual({ resetsAt: null });
+    const next = (event: AgentEvent) => applyBatch(s, { reset: false, events: [env(3, event)] }).limit;
+    expect(next({ type: "exited", code: 0 })).not.toBeNull();
+    expect(next({ type: "user", text: "again" })).toBeNull();
+    expect(next({ type: "tool_call", call_id: "c", name: "Read", input: {} })).toBeNull();
+    expect(next({ type: "switched_to", session_id: "s2", provider: { kind: "kimi" } })).toBeNull();
+  });
+
   it("streams deltas then replaces them with the final text", () => {
     let s = applyBatch(emptyChat(), { reset: true, events: [env(0, { type: "user", text: "hi" })] });
     expect(s.busy).toBe(true);

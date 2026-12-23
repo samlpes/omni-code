@@ -10,7 +10,7 @@ use crate::bin::command;
 use crate::{AdapterError, AgentInput, AgentSession};
 use omni_core::AgentEvent;
 use omni_process::Tree;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,6 +29,13 @@ pub(crate) enum Out {
     Event(AgentEvent),
     /// One line for stdin (the newline is added by the driver).
     Write(String),
+    /// Saves a file for the agent, then answers it with `ok` or `failed`.
+    Save {
+        path: PathBuf,
+        text: String,
+        ok: String,
+        failed: String,
+    },
 }
 
 pub(crate) trait Protocol: Send + 'static {
@@ -237,23 +244,45 @@ pub(crate) fn run<P: Protocol>(
 /// Performs a protocol's outputs. `false` once the session receiver is gone.
 async fn apply(outs: Vec<Out>, stdin: &mut ChildStdin, events: &mpsc::Sender<AgentEvent>) -> bool {
     for out in outs {
-        match out {
+        let mut line = match out {
             Out::Event(ev) => {
                 if events.send(ev).await.is_err() {
                     return false;
                 }
+                continue;
             }
-            Out::Write(mut line) => {
-                line.push('\n');
-                // A failed write means the process is exiting; stdout EOF
-                // ends the loop and the exit is reported from there.
-                if stdin.write_all(line.as_bytes()).await.is_ok() {
-                    let _ = stdin.flush().await;
+            Out::Write(line) => line,
+            Out::Save {
+                path,
+                text,
+                ok,
+                failed,
+            } => match save(&path, &text) {
+                Ok(()) => ok,
+                Err(e) => {
+                    let message = format!("Could not write {}: {e}", path.display());
+                    if events.send(AgentEvent::Error { message }).await.is_err() {
+                        return false;
+                    }
+                    failed
                 }
-            }
+            },
+        };
+        line.push('\n');
+        // A failed write means the process is exiting; stdout EOF ends the
+        // loop and the exit is reported from there.
+        if stdin.write_all(line.as_bytes()).await.is_ok() {
+            let _ = stdin.flush().await;
         }
     }
     true
+}
+
+fn save(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, text)
 }
 
 #[cfg(all(test, unix))]

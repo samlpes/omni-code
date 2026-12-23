@@ -10,7 +10,7 @@
 use crate::AgentInput;
 use crate::process::{Out, Protocol};
 use omni_core::{AgentEvent, ApprovalKind, TokenUsage};
-use omni_policy::{read_kind, write_kind};
+use omni_policy::{Preset, read_kind, write_kind};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -21,7 +21,8 @@ pub struct AcpConfig {
     pub cwd: String,
     /// Provider session id to resume with `session/load`.
     pub resume: Option<String>,
-    /// ACP mode id (e.g. `default`, `plan`).
+    /// A permission preset, which the policy enforces while the agent runs
+    /// in its `default` mode, or an ACP mode id (e.g. `plan`).
     pub mode: Option<String>,
     pub model: Option<String>,
     /// Appended to authentication errors: how to log the CLI in.
@@ -52,6 +53,10 @@ struct Tool {
 struct Approval {
     rpc_id: Value,
     options: Vec<(String, String)>, // (optionId, kind)
+    /// Files the request is about, if it is about editing.
+    edits: Vec<String>,
+    /// Set for a file the agent wants us to write: path and new text.
+    write: Option<(String, String)>,
 }
 
 #[derive(Default)]
@@ -75,6 +80,8 @@ pub struct AcpClient {
     turn_text: Option<String>,
     tools: HashMap<String, Tool>,
     approvals: HashMap<String, Approval>,
+    /// Files the user allowed the agent to edit in this turn, not yet written.
+    approved_edits: Vec<String>,
 }
 
 impl AcpClient {
@@ -202,6 +209,7 @@ impl AcpClient {
             }
             Req::Prompt => {
                 self.prompt = None;
+                self.approved_edits.clear();
                 self.flush(out);
                 self.cancel_approvals(out);
                 if let Some(u) = result.and_then(|r| r.get("usage")).and_then(usage) {
@@ -233,6 +241,11 @@ impl AcpClient {
         self.pump(out);
     }
 
+    fn uses_preset(&self) -> bool {
+        let mode = self.cfg.mode.as_deref();
+        mode.is_none_or(|m| Preset::parse(m).is_some())
+    }
+
     /// The session exists: report it, then apply the requested mode/model.
     fn established(&mut self, r: &Value, out: &mut Vec<Out>) {
         let current_model = r
@@ -245,7 +258,13 @@ impl AcpClient {
             model: self.cfg.model.clone().or(current_model),
         }));
 
-        if let Some(mode) = self.cfg.mode.clone() {
+        let preset = self.uses_preset();
+        let mode = if preset {
+            Some("default".to_string())
+        } else {
+            self.cfg.mode.clone()
+        };
+        if let Some(mode) = mode {
             let modes: Vec<&str> = r
                 .pointer("/modes/availableModes")
                 .and_then(Value::as_array)
@@ -258,7 +277,7 @@ impl AcpClient {
                     out.push(self.request(Req::Setup("mode"), "session/set_mode", params));
                     self.setup_pending += 1;
                 }
-            } else {
+            } else if !preset {
                 out.push(notice(&format!(
                     "This agent has no `{mode}` mode; using its default."
                 )));
@@ -455,7 +474,18 @@ impl AcpClient {
         }
         let kind = approval_kind(&tool.kind, &tool.locations, &self.cfg.cwd);
         let title = tc["title"].as_str().unwrap_or(&tool.name);
-        let summary = if tool.locations.is_empty() {
+        let command = (kind == ApprovalKind::Shell)
+            .then(|| {
+                let of = |v: &Option<Value>| v.as_ref()?["command"].as_str().map(String::from);
+                let text = tc.pointer("/content/0/content/text");
+                of(&tool.input)
+                    .or_else(|| of(&tool.preview))
+                    .or_else(|| text?.as_str().map(String::from))
+            })
+            .flatten();
+        let summary = if let Some(c) = &command {
+            format!("Run: {c}")
+        } else if tool.locations.is_empty() {
             title.to_string()
         } else {
             format!("{title} ({})", tool.locations.join(", "))
@@ -467,11 +497,18 @@ impl AcpClient {
             .flatten()
             .filter_map(|o| Some((o["optionId"].as_str()?.into(), o["kind"].as_str()?.into())))
             .collect();
-        self.approvals
-            .insert(request_id.clone(), Approval { rpc_id, options });
-        let command = (kind == ApprovalKind::Shell)
-            .then(|| tool.input.as_ref()?["command"].as_str().map(String::from))
-            .flatten();
+        let edits = if tool.kind == "edit" {
+            tool.locations.clone()
+        } else {
+            Vec::new()
+        };
+        let approval = Approval {
+            rpc_id,
+            options,
+            edits,
+            write: None,
+        };
+        self.approvals.insert(request_id.clone(), approval);
         out.push(Out::Event(AgentEvent::ApprovalRequest {
             request_id,
             kind,
@@ -481,11 +518,57 @@ impl AcpClient {
         }));
     }
 
+    /// The agent wants us to write a file. Some agents edit project files
+    /// without a permission request, so this is where the policy sees them.
+    fn on_write(&mut self, rpc_id: Value, p: &Value, out: &mut Vec<Out>) {
+        let (Some(path), Some(text)) = (p["path"].as_str(), p["content"].as_str()) else {
+            out.push(rpc_error(&rpc_id, -32602, "path and content are required"));
+            return;
+        };
+        self.flush(out);
+        if let Some(i) = self.approved_edits.iter().position(|e| e == path) {
+            self.approved_edits.remove(i);
+            out.push(save(&rpc_id, path, text.into()));
+            return;
+        }
+        let request_id = format!("{}|write", rpc_key(&rpc_id));
+        let approval = Approval {
+            rpc_id,
+            options: Vec::new(),
+            edits: Vec::new(),
+            write: Some((path.into(), text.into())),
+        };
+        self.approvals.insert(request_id.clone(), approval);
+        out.push(Out::Event(AgentEvent::ApprovalRequest {
+            request_id,
+            kind: write_kind(path, Path::new(&self.cfg.cwd)),
+            summary: format!("Write {}", relative(path, &self.cfg.cwd)),
+            command: None,
+            decided: None,
+        }));
+    }
+
     fn answer(&mut self, request_id: &str, approved: Option<bool>, out: &mut Vec<Out>) {
         let Some(a) = self.approvals.remove(request_id) else {
             out.push(notice("That approval request is no longer pending."));
             return;
         };
+        if let Some((path, text)) = a.write {
+            let approved = approved == Some(true);
+            out.push(if approved {
+                save(&a.rpc_id, &path, text)
+            } else {
+                rpc_error(&a.rpc_id, -32000, "The user denied this change.")
+            });
+            out.push(Out::Event(AgentEvent::ApprovalResolved {
+                request_id: request_id.to_string(),
+                approved,
+            }));
+            return;
+        }
+        if approved == Some(true) {
+            self.approved_edits.extend(a.edits);
+        }
         let pick = |prefs: &[&str]| {
             prefs.iter().find_map(|k| {
                 a.options
@@ -523,9 +606,12 @@ impl AcpClient {
 
 impl Protocol for AcpClient {
     fn start(&mut self) -> Vec<Out> {
+        // An agent in its own mode (`plan`) enforces that itself, and may
+        // write its plan to its own folder.
+        let write = self.uses_preset();
         let params = json!({
             "protocolVersion": 1,
-            "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+            "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": write}, "terminal": false},
             "clientInfo": {"name": "omni-code", "version": env!("CARGO_PKG_VERSION")},
         });
         vec![self.request(Req::Initialize, "initialize", params)]
@@ -547,12 +633,12 @@ impl Protocol for AcpClient {
             (Some("session/request_permission"), Some(id)) => {
                 self.on_permission(id.clone(), &v["params"], &mut out);
             }
+            (Some("fs/write_text_file"), Some(id)) => {
+                self.on_write(id.clone(), &v["params"], &mut out);
+            }
             (Some(_), Some(id)) => {
-                // fs/* and terminal/*: we advertise neither capability.
-                out.push(Out::Write(
-                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not supported by Omni-Code"}})
-                        .to_string(),
-                ));
+                // Reading files and terminals: we advertise neither.
+                out.push(rpc_error(id, -32601, "Method not supported by Omni-Code"));
             }
             (None, Some(id)) => {
                 if let Some(req) = id.as_u64().and_then(|i| self.pending.remove(&i)) {
@@ -603,6 +689,21 @@ fn notice(message: &str) -> Out {
     Out::Event(AgentEvent::Error {
         message: message.to_string(),
     })
+}
+
+fn rpc_error(id: &Value, code: i32, message: &str) -> Out {
+    let error = json!({"code": code, "message": message});
+    Out::Write(json!({"jsonrpc": "2.0", "id": id, "error": error}).to_string())
+}
+
+fn save(id: &Value, path: &str, text: String) -> Out {
+    let error = json!({"code": -32000, "message": "The file could not be written."});
+    Out::Save {
+        path: path.into(),
+        text,
+        ok: json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string(),
+        failed: json!({"jsonrpc": "2.0", "id": id, "error": error}).to_string(),
+    }
 }
 
 fn rpc_key(id: &Value) -> String {
@@ -688,18 +789,19 @@ fn approval_kind(kind: &str, locations: &[String], cwd: &str) -> ApprovalKind {
     }
 }
 
+/// `path` relative to `cwd`, or unchanged if it is elsewhere.
+fn relative(path: &str, cwd: &str) -> String {
+    let cwd = cwd.replace('\\', "/");
+    path.replace('\\', "/")
+        .strip_prefix(&format!("{}/", cwd.trim_end_matches('/')))
+        .map_or_else(|| path.to_string(), String::from)
+}
+
 fn file_edit(c: &Value, cwd: &str) -> AgentEvent {
     let path = c["path"].as_str().unwrap_or_default();
     let old = c["oldText"].as_str().unwrap_or_default();
     let new = c["newText"].as_str().unwrap_or_default();
-    let rel = path
-        .replace('\\', "/")
-        .strip_prefix(&format!(
-            "{}/",
-            cwd.replace('\\', "/").trim_end_matches('/')
-        ))
-        .map(String::from)
-        .unwrap_or_else(|| path.to_string());
+    let rel = relative(path, cwd);
     let diff = similar::TextDiff::from_lines(old, new)
         .unified_diff()
         .context_radius(3)
@@ -807,6 +909,7 @@ mod tests {
             match o {
                 Out::Event(e) => events.push(e),
                 Out::Write(w) => writes.push(serde_json::from_str(&w).unwrap()),
+                Out::Save { .. } => {}
             }
         }
         (events, writes)
@@ -924,7 +1027,7 @@ mod tests {
             outs.into_iter()
                 .filter_map(|o| match o {
                     Out::Event(e) => Some(e),
-                    Out::Write(_) => None,
+                    _ => None,
                 })
                 .collect()
         };
@@ -954,6 +1057,102 @@ mod tests {
     }
 
     #[test]
+    fn writes_go_through_the_policy_once() {
+        let mut c = AcpClient::new(AcpConfig {
+            mode: Some("ask".into()),
+            ..cfg()
+        });
+        assert!(matches!(&c.start()[..], [Out::Write(w)] if w.contains(r#""writeTextFile":true"#)));
+        let write = |id: u32, path: &str| {
+            json!({"jsonrpc": "2.0", "id": id, "method": "fs/write_text_file",
+                "params": {"sessionId": "s1", "path": path, "content": "new"}})
+            .to_string()
+        };
+        let answer = |c: &mut AcpClient, id: &str, approved| {
+            c.on_input(AgentInput::Approve {
+                request_id: id.into(),
+                approved,
+            })
+        };
+        let asked = c.on_line(&write(7, "C:/work/fx/src/a.rs"));
+        let [
+            Out::Event(AgentEvent::ApprovalRequest {
+                request_id,
+                kind,
+                summary,
+                ..
+            }),
+        ] = &asked[..]
+        else {
+            panic!("{asked:?}")
+        };
+        assert_eq!(*kind, ApprovalKind::WriteInProject);
+        assert_eq!(summary, "Write src/a.rs");
+        let outs = answer(&mut c, request_id, true);
+        assert!(
+            matches!(&outs[0], Out::Save { text, ok, .. } if text == "new" && ok.contains(r#""id":7"#))
+        );
+
+        // Denied, or cancelled with the turn: nothing is written.
+        let outs = c.on_line(&write(8, "C:/other/a.rs"));
+        assert!(
+            matches!(&outs[0], Out::Event(AgentEvent::ApprovalRequest { kind, .. })
+            if *kind == ApprovalKind::WriteOutside)
+        );
+        let outs = answer(&mut c, "8|write", false);
+        assert!(matches!(&outs[0], Out::Write(w) if w.contains("denied")));
+
+        // The agent asked by itself: one question is enough, for one write.
+        let ask = json!({"jsonrpc": "2.0", "id": 9, "method": "session/request_permission", "params": {
+            "options": [{"optionId": "y", "kind": "allow_once"}],
+            "toolCall": {"toolCallId": "t", "title": "Write", "kind": "edit",
+                "locations": [{"path": "C:/work/fx/b.rs"}]}}});
+        c.on_line(&ask.to_string());
+        answer(&mut c, "9|t", true);
+        let direct = c.on_line(&write(10, "C:/work/fx/b.rs"));
+        assert!(matches!(&direct[..], [Out::Save { .. }]));
+        let again = c.on_line(&write(11, "C:/work/fx/b.rs"));
+        assert!(matches!(
+            &again[0],
+            Out::Event(AgentEvent::ApprovalRequest { .. })
+        ));
+
+        let mut plan = AcpClient::new(AcpConfig {
+            mode: Some("plan".into()),
+            ..cfg()
+        });
+        assert!(
+            matches!(&plan.start()[..], [Out::Write(w)] if w.contains(r#""writeTextFile":false"#))
+        );
+    }
+
+    #[test]
+    fn a_preset_selects_the_mode_in_which_the_agent_asks() {
+        let set_up = |mode: Option<&str>, current: &str| {
+            let mut c = AcpClient::new(AcpConfig {
+                mode: mode.map(String::from),
+                ..cfg()
+            });
+            c.start();
+            c.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+            let modes = json!({"availableModes": [{"id": "default"}, {"id": "yolo"}], "currentModeId": current});
+            let r =
+                json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s", "modes": modes}});
+            c.on_line(&r.to_string()).split_off(1) // after `Started`
+        };
+        for mode in [None, Some("ask"), Some("full_auto")] {
+            assert!(set_up(mode, "default").is_empty());
+            assert!(
+                matches!(&set_up(mode, "yolo")[..], [Out::Write(w)] if w.contains(r#""modeId":"default""#))
+            );
+        }
+        assert!(matches!(
+            &set_up(Some("nope"), "default")[..],
+            [Out::Event(AgentEvent::Error { .. })]
+        ));
+    }
+
+    #[test]
     fn applies_mode_and_model_then_prompts() {
         let mut c = AcpClient::new(AcpConfig {
             mode: Some("yolo".into()),
@@ -964,7 +1163,7 @@ mod tests {
             outs.into_iter()
                 .filter_map(|o| match o {
                     Out::Write(w) => Some(serde_json::from_str(&w).unwrap()),
-                    Out::Event(_) => None,
+                    _ => None,
                 })
                 .collect()
         };

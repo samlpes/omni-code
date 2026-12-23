@@ -23,6 +23,7 @@ fn fake_claude(dir: &Path) -> std::path::PathBuf {
         &script,
         format!(
             "#!/bin/sh\n\
+             [ \"$1\" = --version ] && exit 0\n\
              echo \"$@\" >> '{log}'\n\
              echo \"$PWD\" >> '{cwd}'\n\
              while IFS= read -r line; do\n\
@@ -169,8 +170,7 @@ async fn start_stream_persist_stop_resume() {
     wait_until("resumed turn", || done_count(&store) == 3).await;
     assert!(mgr.is_live(session.id));
     let args = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
-    // (detect_all ran `--version` once; skip it)
-    let runs: Vec<_> = args.lines().filter(|l| l.starts_with("-p")).collect();
+    let runs: Vec<_> = args.lines().collect();
     assert_eq!(runs.len(), 2, "one process per launch: {args}");
     assert!(runs[0].contains("--model haiku --permission-prompt-tool stdio"));
     assert!(!runs[0].contains("--resume"));
@@ -387,6 +387,7 @@ fn asking_claude(dir: &Path) -> std::path::PathBuf {
     std::fs::write(
         &script,
         r#"#!/bin/sh
+[ "$1" = --version ] && exit 0
 n=0
 while IFS= read -r line; do
   case "$line" in

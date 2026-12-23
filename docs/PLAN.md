@@ -90,7 +90,7 @@ omni-code/
 
 **5. Policy.** Per project, stored in the app database (not a project file, which an agent could edit to grant itself permissions), with categories `read`, `write_in_project`, `write_outside`, `shell`, `network`, `git_push`, each set to allow/ask/deny, plus command allow-lists. One approvals inbox in the UI. Adapter mapping: Claude via its stream-json control channel (`--permission-prompt-tool stdio`), ACP via request_permission, Codex via sandbox flags (app-server approvals later), API agent loop natively. A PTY session can't be enforced, so the UI labels it "unmanaged".
 
-**6. Usage & quota.** Each `Usage` event is stored per provider/account. A rolling-window model per subscription (e.g. 5h and weekly windows, configurable) is combined with hard signals from rate-limit errors and messages. Router fallback is driven by `omni-usage::availability(provider)`. Dashboard: spend, tokens and window status per provider.
+**6. Usage & quota.** Each `Usage` event is stored per provider/account. Quota windows come from what the provider reports (Claude: 5h and weekly), combined with hard signals from rate-limit errors and messages. Router fallback is driven by `omni-usage::availability(provider)`. Dashboard: spend, tokens and window status per provider.
 
 **7. Memory & handoffs.** SQLite tables for tasks, decisions, plans and notes, plus optional `.omni/memory/*.md` that you can edit. On handoff, `omni-memory` builds a compact packet (goal, plan, decisions, relevant files, previous agent's summary) and injects it as the first message. The MCP server (`rmcp`, stdio and local HTTP) exposes `memory.search`, `memory.write`, `task.*` and the approval tool to every MCP-capable CLI.
 
@@ -103,7 +103,7 @@ omni-code/
 2. **M1 First agent end to end**: Claude adapter, session manager, chat pane with streaming, tool-call rendering and persisted history.
 3. **M2 All MVP providers**: Codex, ACP/Gemini, OpenAI-compatible + agent loop, PTY fallback pane, provider settings and detection screen.
 4. **M3 Workspace & policy**: in-place/worktree choice, diff review and merge, policy engine, approvals inbox, adapter mappings. **Done.**
-5. **M4 Usage & routing**: usage capture, quota windows, dashboard, rule-based routing with automatic fallback.
+5. **M4 Usage & routing**: usage capture, quota windows, dashboard, rule-based routing with automatic fallback. **Done**, with keyword rules, and asking before a switch by default.
 6. **M5 Memory & MCP**: project memory, handoff packets, built-in MCP server wired into Claude, Codex and Gemini sessions.
 7. **M6 Advanced orchestration**: lead-agent delegation, then parallel race and compare with optional judge.
 8. **M7 Packaging**: Tauri bundles (msi/dmg/AppImage+deb), auto-updater (optional), settings import/export.

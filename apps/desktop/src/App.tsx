@@ -17,9 +17,11 @@ import {
 } from "./api";
 import { Approvals } from "./Approvals";
 import { Permissions } from "./Permissions";
+import { RoutingForm } from "./RoutingForm";
 import { Settings } from "./Settings";
 import { TaskView } from "./TaskView";
 import { closeTermsOf } from "./terminals";
+import { Usage } from "./Usage";
 import "./App.css";
 
 function errText(e: unknown): string {
@@ -38,7 +40,7 @@ export default function App() {
   const [providers, setProviders] = useState<Detection[]>([]);
   const [endpoints, setEndpoints] = useState<EndpointView[]>([]);
   const [detecting, setDetecting] = useState(false);
-  const [view, setView] = useState<"project" | "settings" | "approvals">("project");
+  const [view, setView] = useState<"project" | "settings" | "approvals" | "usage">("project");
   const [projects, setProjects] = useState<Project[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -123,6 +125,9 @@ export default function App() {
           Approvals
           {approvals.length > 0 && <span className="count">{approvals.length}</span>}
         </button>
+        <button className={`inbox ${view === "usage" ? "active" : ""}`} onClick={() => setView("usage")}>
+          Usage
+        </button>
         <div className="section-title">
           Projects
           <button className="icon" title="Add project folder" onClick={addProject}>
@@ -155,9 +160,9 @@ export default function App() {
         <ul className="providers">
           {providers.map((d) => (
             <li key={providerKey(d.provider)} title={d.error ?? d.target} onClick={() => setView("settings")}>
-              <span className={`dot ${d.installed ? "live" : "errored"}`} />
+              <span className={`dot ${d.installed && d.signed_in !== false ? "live" : "errored"}`} />
               {providerLabel(d.provider)}
-              <span className="muted small">{d.installed ? d.version : "not found"}</span>
+              <span className="muted small">{!d.installed ? "not found" : d.signed_in === false ? "not signed in" : d.version}</span>
             </li>
           ))}
         </ul>
@@ -174,6 +179,8 @@ export default function App() {
         )}
         {view === "approvals" ? (
           <Approvals pending={approvals} onOpen={openApproval} onError={showError} />
+        ) : view === "usage" ? (
+          <Usage onError={showError} />
         ) : view === "settings" ? (
           <Settings
             detections={providers}
@@ -220,7 +227,8 @@ function ProjectView(props: {
   const { project, endpoints, onError, onRemove, focus } = props;
   const [tasks, setTasks] = useState<Task[]>([]);
   const [selected, setSelected] = useState<string | null>(focus?.taskId ?? null);
-  const [permissions, setPermissions] = useState(false);
+  const [panel, setPanel] = useState<"agents" | "permissions" | null>(null);
+  const closePanel = () => setPanel(null);
   const [composing, setComposing] = useState(false);
 
   const refreshTasks = useCallback(async () => {
@@ -245,7 +253,18 @@ function ProjectView(props: {
           <div className="muted small">{project.root}</div>
         </div>
         <div className="row">
-          <button className="ghost" onClick={() => setPermissions((v) => !v)} title="What agents may do without asking">
+          <button
+            className="ghost"
+            onClick={() => setPanel((p) => (p === "agents" ? null : "agents"))}
+            title="Which agents to use, and what happens at a usage limit"
+          >
+            Agents
+          </button>
+          <button
+            className="ghost"
+            onClick={() => setPanel((p) => (p === "permissions" ? null : "permissions"))}
+            title="What agents may do without asking"
+          >
             Permissions
           </button>
           <button className="ghost" onClick={onRemove} title="Remove from Omni-Code (files are untouched)">
@@ -253,9 +272,10 @@ function ProjectView(props: {
           </button>
         </div>
       </header>
-      {permissions && (
-        <Permissions projectId={project.id} onError={onError} onClose={() => setPermissions(false)} />
+      {panel === "agents" && (
+        <RoutingForm projectId={project.id} endpoints={endpoints} onError={onError} onClose={closePanel} />
       )}
+      {panel === "permissions" && <Permissions projectId={project.id} onError={onError} onClose={closePanel} />}
 
       <div className="project-body">
         <section className="task-column">
@@ -318,7 +338,7 @@ function NewTaskForm(props: {
   const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
   const choices: ProviderId[] = providerChoices(props.endpoints);
-  const [provider, setProvider] = useState("claude_code");
+  const [provider, setProvider] = useState("");
   const [isolation, setIsolation] = useState<Isolation>("in_place");
 
   const submit = async (e: React.FormEvent) => {
@@ -349,6 +369,7 @@ function NewTaskForm(props: {
       />
       <div className="row">
         <select value={provider} onChange={(e) => setProvider(e.target.value)} title="Default agent for this task">
+          <option value="">{providerLabel(null)}</option>
           {choices.map((c) => (
             <option key={providerKey(c)} value={providerKey(c)}>
               {providerLabel(c)}

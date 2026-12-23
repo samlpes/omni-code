@@ -1,3 +1,4 @@
+use crate::{ProviderId, SessionId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// Normalized stream event. Every adapter (CLI or API) translates its native
@@ -66,6 +67,16 @@ pub enum AgentEvent {
         message: String,
         resets_at: Option<String>,
     },
+    /// How much of the provider's quota is used. Kept per provider, not in
+    /// the session's log, and not shown in the chat.
+    Quota {
+        windows: Vec<QuotaWindow>,
+    },
+    /// Another agent took over this session's task in a new session.
+    SwitchedTo {
+        session_id: SessionId,
+        provider: ProviderId,
+    },
     /// The current turn finished; the agent is idle and waiting for input.
     Done {
         summary: Option<String>,
@@ -103,6 +114,8 @@ impl AgentEvent {
             Self::ApprovalResolved { .. } => "approval_resolved",
             Self::Usage(_) => "usage",
             Self::RateLimit { .. } => "rate_limit",
+            Self::Quota { .. } => "quota",
+            Self::SwitchedTo { .. } => "switched_to",
             Self::Done { .. } => "done",
             Self::Error { .. } => "error",
         }
@@ -120,6 +133,16 @@ pub enum ApprovalKind {
     Network,
     GitPush,
     Other,
+}
+
+/// One rolling quota window of a subscription.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaWindow {
+    /// The provider's name for it, e.g. `five_hour` or `seven_day`.
+    pub name: String,
+    /// Used share: 0 to 1, more if the provider allows going over.
+    pub used: f64,
+    pub resets_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

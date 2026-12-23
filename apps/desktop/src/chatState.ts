@@ -1,5 +1,6 @@
 // Folds a session's event stream into renderable chat items.
 // Pure functions: the same reducer handles history snapshots and live batches.
+import { fmtTime, providerLabel } from "./api";
 import type { ApprovalKind, Envelope, StreamBatch, TokenUsage } from "./api";
 
 export type ChatItem =
@@ -36,6 +37,8 @@ export interface ChatState {
   streamThinking: string;
   /** A turn is in progress (between a user message and done/exit). */
   busy: boolean;
+  /** The provider stopped at its usage limit and nobody has continued since. */
+  limit: { resetsAt: string | null } | null;
   totals: { cost: number; input: number; output: number };
 }
 
@@ -45,6 +48,7 @@ export const emptyChat = (): ChatState => ({
   streamText: "",
   streamThinking: "",
   busy: false,
+  limit: null,
   totals: { cost: 0, input: 0, output: 0 },
 });
 
@@ -67,6 +71,7 @@ function applyOne(s: ChatState, env: Envelope) {
     case "user":
       s.items.push({ kind: "user", key, text: ev.text });
       s.busy = true;
+      s.limit = null;
       break;
     case "text":
       if (ev.delta) s.streamText += ev.text;
@@ -83,6 +88,7 @@ function applyOne(s: ChatState, env: Envelope) {
       }
       break;
     case "tool_call":
+      s.limit = null; // it went on working
       s.items.push({ kind: "tool", key, callId: ev.call_id, name: ev.name, input: ev.input });
       break;
     case "tool_result": {
@@ -99,11 +105,12 @@ function applyOne(s: ChatState, env: Envelope) {
       s.totals.output += ev.output_tokens;
       break;
     case "rate_limit":
+      s.limit = { resetsAt: ev.resets_at };
       s.items.push({
         kind: "notice",
         key,
         tone: "warn",
-        text: ev.resets_at ? `${ev.message} (resets ${new Date(ev.resets_at).toLocaleString()})` : ev.message,
+        text: ev.resets_at ? `${ev.message} (resets ${fmtTime(ev.resets_at)})` : ev.message,
       });
       break;
     case "error":
@@ -142,6 +149,10 @@ function applyOne(s: ChatState, env: Envelope) {
       s.streamText = "";
       s.streamThinking = "";
       s.items.push({ kind: "notice", key, tone: "info", text: "Agent process ended. Sending a message resumes the conversation." });
+      break;
+    case "switched_to":
+      s.limit = null;
+      s.items.push({ kind: "notice", key, tone: "info", text: `${providerLabel(ev.provider)} continues this task in its own tab.` });
       break;
     case "started":
       break;

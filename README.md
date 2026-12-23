@@ -13,12 +13,13 @@ crates/omni-agentloop     built-in tool-using agent loop for OpenAI-compatible A
 crates/omni-orchestrator  session lifecycle, event log, live streams, approvals
 crates/omni-workspace     per-task worktrees: review, save, merge, discard
 crates/omni-policy        permission presets and per-project rules
+crates/omni-usage         usage, limits and the choice of agent
 crates/omni-process       starts and stops whole process trees
 crates/omni-pty           raw terminal panes (any CLI, unmanaged)
 apps/desktop              Tauri app (src-tauri = Rust shell, src = React UI)
 fixtures/streams          recorded agent output used by the parser tests
 ```
-More crates (usage, memory) arrive milestone by milestone.
+More crates (memory) arrive milestone by milestone.
 
 ## Providers
 - **Agent CLIs** use your own logins and subscriptions. Sign in once in a terminal (`claude`, `codex login`, `gemini`, `kimi login`); Omni-Code finds the CLIs on PATH and in their default install folders. Override a location with `OMNI_CLAUDE_BIN`, `OMNI_CODEX_BIN`, `OMNI_GEMINI_BIN` or `OMNI_KIMI_BIN`.

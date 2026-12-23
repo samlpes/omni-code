@@ -17,6 +17,7 @@ omni-policy = { path = "crates/omni-policy" }
 omni-process = { path = "crates/omni-process" }
 omni-pty = { path = "crates/omni-pty" }
 omni-orchestrator = { path = "crates/omni-orchestrator" }
+omni-usage = { path = "crates/omni-usage" }
 omni-workspace = { path = "crates/omni-workspace" }
 
 serde = { version = "1", features = ["derive"] }

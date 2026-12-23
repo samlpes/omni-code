@@ -27,6 +27,8 @@ use tokio::sync::mpsc;
 /// Environment variable overriding the `codex` executable.
 pub const BINARY_ENV: &str = "OMNI_CODEX_BIN";
 
+const LOGIN_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct CodexAdapter {
     binary: PathBuf,
 }
@@ -100,7 +102,21 @@ impl AgentAdapter for CodexAdapter {
     }
 
     async fn detect(&self) -> Detection {
-        crate::detect_binary(self.provider(), &self.binary).await
+        let mut found = crate::detect_binary(self.provider(), &self.binary).await;
+        if found.installed {
+            let mut cmd = crate::bin::command(&self.binary);
+            cmd.args(["login", "status"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            let status = tokio::time::timeout(LOGIN_STATUS_TIMEOUT, cmd.status()).await;
+            found.signed_in = match status {
+                Ok(Ok(s)) => Some(s.success()),
+                _ => None,
+            };
+        }
+        found
     }
 
     async fn start(&self, spec: SessionSpec) -> Result<AgentSession, AdapterError> {

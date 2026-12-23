@@ -102,6 +102,7 @@ export type AgentEvent =
   | { type: "approval_resolved"; request_id: string; approved: boolean }
   | ({ type: "usage" } & TokenUsage)
   | { type: "rate_limit"; message: string; resets_at: string | null }
+  | { type: "switched_to"; session_id: string; provider: ProviderId }
   | { type: "done"; summary: string | null }
   | { type: "error"; message: string }
   | { type: "exited"; code: number | null };
@@ -156,9 +157,45 @@ export interface StreamBatch {
 export interface Detection {
   provider: ProviderId;
   installed: boolean;
+  /** null if the provider offers no quick way to tell. */
+  signed_in: boolean | null;
   version: string | null;
   target: string;
   error: string | null;
+}
+
+/** One rolling quota window, e.g. `five_hour`. `used` is a share: 0.4 = 40 %. */
+export interface QuotaWindow {
+  name: string;
+  used: number;
+  resets_at: string | null;
+}
+
+export interface UsageTotals {
+  turns: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+}
+
+/** Mirrors omni_usage::ProviderUsage. */
+export interface ProviderUsage {
+  provider: ProviderId;
+  /** Empty if the provider does not report its quota. */
+  windows: QuotaWindow[];
+  windows_at: string | null;
+  limit: { message: string; since: string; until: string | null } | null;
+  day: UsageTotals;
+  week: UsageTotals;
+  month: UsageTotals;
+}
+
+/** Mirrors omni_usage::Routing. */
+export interface Routing {
+  /** Providers that may be chosen automatically, best first. */
+  order: ProviderId[];
+  on_limit: "ask" | "switch";
+  rules: { words: string[]; provider: ProviderId }[];
 }
 
 /** An OpenAI-compatible API endpoint; its key lives in the OS keyring. */
@@ -230,6 +267,15 @@ export const api = {
   },
   projectPolicy: (id: string) => invoke<ProjectPolicy>("get_project_policy", { id }),
   saveProjectPolicy: (id: string, policy: ProjectPolicy) => invoke<void>("save_project_policy", { id, policy }),
+
+  usageReport: () => invoke<ProviderUsage[]>("usage_report"),
+  routing: (id: string) => invoke<Routing>("get_routing", { id }),
+  saveRouting: (id: string, routing: Routing) => invoke<void>("save_routing", { id, routing }),
+  /** Providers that could take over a session now, best first. */
+  alternatives: (sessionId: string) => invoke<ProviderId[]>("alternatives", { sessionId }),
+  /** Continues the session's task with another provider, in a new session. */
+  continueWith: (sessionId: string, provider: ProviderId, permissionMode: string) =>
+    invoke<Session>("continue_with", { sessionId, provider, permissionMode }),
 
   listEndpoints: () => invoke<EndpointView[]>("list_endpoints"),
   /** apiKey: undefined keeps the stored key, "" deletes it. */
@@ -331,7 +377,7 @@ export function providerKey(p: ProviderId): string {
 }
 
 export function providerLabel(p: ProviderId | null): string {
-  if (!p) return "Claude Code (default)";
+  if (!p) return "Automatic";
   switch (p.kind) {
     case "claude_code":
       return "Claude Code";
@@ -358,6 +404,22 @@ export const CLI_PROVIDERS: ProviderId[] = [
 /** Every provider a task can be assigned to: the CLIs plus configured API endpoints. */
 export function providerChoices(endpoints: Endpoint[]): ProviderId[] {
   return [...CLI_PROVIDERS, ...endpoints.map((e): ProviderId => ({ kind: "open_ai_compat", endpoint: e.name }))];
+}
+
+/** The start of the message a taking-over agent gets. Mirrors omni-orchestrator's handoff.rs. */
+export const HANDOFF_START = "You are taking over this task from another AI agent";
+
+export function fmtTokens(n: number): string {
+  return n >= 1_000_000 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+}
+
+/** "15:00" today, otherwise with the date. */
+export function fmtTime(iso: string): string {
+  const d = new Date(iso);
+  const time: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit" };
+  return d.toDateString() === new Date().toDateString()
+    ? d.toLocaleTimeString([], time)
+    : d.toLocaleString([], { ...time, weekday: "short", day: "numeric", month: "short" });
 }
 
 /** Agent CLIs that can also run raw in a terminal tab. */

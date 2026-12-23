@@ -53,6 +53,8 @@ export interface WorkspaceMerge {
   target_branch: string;
   target_commit: string;
   merged: boolean;
+  /** Files changed differently on both sides; if any, nothing was merged. */
+  conflicts: string[];
 }
 
 export interface NewTask {
@@ -155,6 +157,11 @@ export const api = {
   createTask: (task: NewTask) => invoke<Task>("create_task", { task }),
   reviewWorktree: (taskId: string) => invoke<WorkspaceReview>("review_worktree", { taskId }),
   mergeWorktree: (taskId: string) => invoke<WorkspaceMerge>("merge_worktree", { taskId }),
+
+  /** Commits the task's work to its branch; null if there was nothing to save. */
+  commitWorktree: (taskId: string, message: string) => invoke<string | null>("commit_worktree", { taskId, message }),
+  discardWorktree: (taskId: string) => invoke<void>("discard_worktree", { taskId }),
+  cleanUpWorktree: (taskId: string) => invoke<void>("clean_up_worktree", { taskId }),
 
   detectProviders: () => invoke<Detection[]>("detect_providers"),
   listSessions: (taskId: string) => invoke<Session[]>("list_sessions", { taskId }),

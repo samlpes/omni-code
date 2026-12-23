@@ -244,6 +244,17 @@ async fn worktree_session_runs_in_task_checkout() {
 
     mgr.stop_all();
     wait_until("worktree exit", || !mgr.is_live(session.id)).await;
+
+    // Once the worktree is gone, neither the session nor the task may restart.
+    mgr.workspace().discard(dir.path(), task.id).await.unwrap();
+    let error = mgr.send(session.id, "more".into()).await.unwrap_err();
+    assert!(error.to_string().contains("closed"), "{error}");
+    let again = StartRequest {
+        task_id: task.id,
+        ..Default::default()
+    };
+    assert!(mgr.start(again).await.is_err());
+    assert!(!expected.exists());
 }
 
 #[tokio::test]

@@ -8,8 +8,8 @@
 
 use omni_adapters::{AgentAdapter, AgentInput, AgentSession, Detection, SessionSpec};
 use omni_core::{
-    AgentEvent, Isolation, ProjectId, ProviderId, Session, SessionId, SessionOptions,
-    SessionStatus, TaskId, TaskStatus,
+    AgentEvent, Isolation, Project, ProjectId, ProviderId, Session, SessionId, SessionOptions,
+    SessionStatus, Task, TaskId, TaskStatus,
 };
 use omni_store::{Store, StoreError};
 use serde::Serialize;
@@ -160,6 +160,7 @@ impl SessionManager {
             .unwrap_or(ProviderId::ClaudeCode);
         self.adapter(&provider)?; // fail before creating a session row
         let project = store.get_project(task.project_id)?;
+        check_open(&task, &project)?;
         let prompt = if task.prompt.trim().is_empty() {
             task.title.clone()
         } else {
@@ -192,6 +193,8 @@ impl SessionManager {
         let stream = self.shared.stream(id);
         let _sending = stream.sending.lock().await;
         let session = self.shared.store.get_session(id)?;
+        let task = self.shared.store.get_task(session.task_id)?;
+        check_open(&task, &self.shared.store.get_project(task.project_id)?)?;
         if self.is_live(id) {
             self.shared
                 .record(id, AgentEvent::User { text: text.clone() });
@@ -411,6 +414,21 @@ impl SessionManager {
         ));
         Ok(())
     }
+}
+
+/// A worktree task ends when its worktree is removed: the stored base commit
+/// is write-once and would not match a newly created one.
+fn check_open(task: &Task, project: &Project) -> Result<()> {
+    let removed = || {
+        let worktrees = project.root.join(".omni").join("worktrees");
+        task.base_commit.is_some() && !worktrees.join(task.id.to_string()).exists()
+    };
+    if task.status == TaskStatus::Cancelled || removed() {
+        return Err(OrchestratorError::Unsupported(
+            "This task is closed. Create a new task to continue".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl Shared {

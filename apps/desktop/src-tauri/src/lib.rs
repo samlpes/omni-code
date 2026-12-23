@@ -82,6 +82,9 @@ pub fn run() {
             terminal::close_terminal,
             workspace::review_worktree,
             workspace::merge_worktree,
+            workspace::commit_worktree,
+            workspace::discard_worktree,
+            workspace::clean_up_worktree,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Omni-Code");

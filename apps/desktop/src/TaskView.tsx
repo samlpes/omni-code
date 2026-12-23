@@ -152,7 +152,15 @@ export function TaskView(props: {
         />
       )}
       {tab.kind === "session" && <Chat key={tab.id} sessionId={tab.id} onError={onError} onSettled={settled} />}
-      {tab.kind === "review" && <Review task={task} onMerged={onTaskChanged} />}
+      {tab.kind === "review" && (
+        <Review
+          task={task}
+          sessionId={sessions[sessions.length - 1]?.id ?? null}
+          live={sessions.some((s) => s.live)}
+          onChanged={settled}
+          onAsked={(id) => setTab({ kind: "session", id })}
+        />
+      )}
     </div>
   );
 }

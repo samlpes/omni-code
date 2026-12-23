@@ -1,7 +1,9 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import {
   api,
+  defaultMode,
   Endpoint,
+  Preset,
   ProviderId,
   providerChoices,
   providerKey,
@@ -26,8 +28,10 @@ export function TaskView(props: {
   endpoints: Endpoint[];
   onError: (msg: string) => void;
   onTaskChanged: () => void;
+  /** A session to show, e.g. opened from the approvals inbox. */
+  focus: string | null;
 }) {
-  const { task, cwd, endpoints, onError, onTaskChanged } = props;
+  const { task, cwd, endpoints, onError, onTaskChanged, focus } = props;
   const [sessions, setSessions] = useState<Session[]>([]);
   const terms = useTerms(task.id);
   const [tab, setTab] = useState<Tab>({ kind: "launcher" });
@@ -51,8 +55,8 @@ export function TaskView(props: {
   );
 
   useEffect(() => {
-    refresh();
-  }, [refresh]);
+    refresh(focus ?? undefined);
+  }, [refresh, focus]);
 
   const settled = useCallback(() => {
     refresh();
@@ -177,16 +181,26 @@ function Launcher(props: {
   const [provider, setProvider] = useState<ProviderId>(task.provider ?? { kind: "claude_code" });
   const profile = providerProfile(provider, endpoints);
   const [model, setModel] = useState("");
-  const [mode, setMode] = useState(profile.defaultMode);
+  const [preset, setPreset] = useState<Preset>("ask");
+  /** null: not picked by hand, so the project's usual choice applies. */
+  const [picked, setPicked] = useState<string | null>(null);
+  const mode = picked ?? defaultMode(profile.modes, preset);
   const [launching, setLaunching] = useState(false);
-  const [preset, setPreset] = useState("shell");
+  const [terminal, setTerminal] = useState("shell");
+
+  useEffect(() => {
+    api
+      .projectPolicy(task.project_id)
+      .then((p) => setPreset(p.preset))
+      .catch((e) => onError(String(e)));
+  }, [task.project_id, onError]);
 
   const pick = (key: string) => {
     const p = choices.find((c) => providerKey(c) === key);
     if (!p) return;
     setProvider(p);
     setModel("");
-    setMode(providerProfile(p, endpoints).defaultMode);
+    setPicked(null);
   };
 
   const start = async () => {
@@ -228,7 +242,7 @@ function Launcher(props: {
             <option key={m} value={m} />
           ))}
         </datalist>
-        <select value={mode} onChange={(e) => setMode(e.target.value)} title={hint}>
+        <select value={mode} onChange={(e) => setPicked(e.target.value)} title={hint}>
           {profile.modes.map((m) => (
             <option key={m.value} value={m.value}>
               {m.label}
@@ -244,14 +258,14 @@ function Launcher(props: {
       <h3>Or open a terminal</h3>
       <div className="muted small">Runs a shell or an agent CLI raw, exactly as in your own terminal.</div>
       <div className="row">
-        <select value={preset} onChange={(e) => setPreset(e.target.value)}>
+        <select value={terminal} onChange={(e) => setTerminal(e.target.value)}>
           {TERMINAL_PRESETS.map((p) => (
             <option key={p.value} value={p.value}>
               {p.label}
             </option>
           ))}
         </select>
-        <button className="ghost" onClick={() => props.onTerminal(preset)}>
+        <button className="ghost" onClick={() => props.onTerminal(terminal)}>
           Open terminal
         </button>
       </div>

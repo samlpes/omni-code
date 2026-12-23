@@ -62,12 +62,12 @@ pub enum SessionStatus {
 }
 
 /// Per-session launch options, persisted so a session can be resumed with
-/// the same settings. Interim until the unified policy layer (M3) replaces
-/// `permission_mode`.
+/// the same settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionOptions {
-    /// Provider-native permission mode, e.g. Claude's `default`, `acceptEdits`,
-    /// `plan`, `bypassPermissions`. `None` = provider default.
+    /// A permission preset (`ask`, `auto_edit`, `read_only`, `full_auto`; see
+    /// `omni-policy`) or a provider-native mode such as `plan`, which is
+    /// passed to the agent as is. `None` = ask.
     #[serde(default)]
     pub permission_mode: Option<String>,
 }

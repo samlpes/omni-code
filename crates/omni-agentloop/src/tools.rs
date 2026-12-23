@@ -1,6 +1,5 @@
-//! The tools the built-in agent can call, their JSON schemas, the interim
-//! permission policy (replaced by the unified policy layer in M3) and their
-//! execution. Every path is confined to the session's working directory.
+//! The tools the built-in agent can call, their JSON schemas, which of
+//! them need approval, and their execution. Every path is confined to the session's working directory.
 
 use omni_core::{AgentEvent, ApprovalKind};
 use omni_process::Tree;
@@ -18,35 +17,16 @@ const MAX_READ_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_MATCHES: usize = 200;
 const MAX_LIST: usize = 500;
 
-/// Interim permission policy, chosen per session (`SessionOptions::permission_mode`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Policy {
-    /// Ask before writing files or running commands.
-    Ask,
-    /// Write files freely, ask before commands.
-    AutoEdit,
-    /// Never ask.
-    Yolo,
-    /// No writes, no commands.
-    ReadOnly,
-}
-
-impl Policy {
-    pub fn parse(mode: Option<&str>) -> Self {
-        match mode {
-            Some("auto_edit") => Self::AutoEdit,
-            Some("yolo") => Self::Yolo,
-            Some("read_only") => Self::ReadOnly,
-            _ => Self::Ask,
-        }
-    }
-}
-
 /// Whether a call may run.
 #[derive(Debug, PartialEq)]
 pub enum Gate {
     Allow,
-    Ask(ApprovalKind, String),
+    /// The policy layer or the user decides.
+    Ask {
+        kind: ApprovalKind,
+        summary: String,
+        command: Option<String>,
+    },
     Deny(String),
 }
 
@@ -114,38 +94,37 @@ pub fn definitions() -> Value {
     ])
 }
 
-/// Decides whether a call needs approval under `policy`.
-pub fn gate(name: &str, args: &Value, root: &Path, policy: Policy) -> Gate {
+/// Decides whether a call needs approval. Reads are confined to the project
+/// and always allowed; writes outside it are impossible.
+pub fn gate(name: &str, args: &Value, root: &Path) -> Gate {
     let arg = |k: &str| args[k].as_str().unwrap_or_default().to_string();
     match name {
         "write_file" | "edit_file" => {
-            if resolve(root, &arg("path")).is_err() {
-                return Gate::Deny(format!("{} is outside the project", arg("path")));
-            }
-            match policy {
-                Policy::ReadOnly => Gate::Deny("this session is read-only".into()),
-                Policy::Ask => Gate::Ask(
-                    ApprovalKind::WriteInProject,
-                    format!(
-                        "{} {}",
+            let path = arg("path");
+            match omni_policy::write_kind(&path, root) {
+                ApprovalKind::WriteOutside => Gate::Deny(format!("{path} is outside the project")),
+                kind => Gate::Ask {
+                    kind,
+                    summary: format!(
+                        "{} {path}",
                         if name == "write_file" {
                             "Write"
                         } else {
                             "Edit"
-                        },
-                        arg("path")
+                        }
                     ),
-                ),
-                Policy::AutoEdit | Policy::Yolo => Gate::Allow,
+                    command: None,
+                },
             }
         }
-        "run_shell" => match policy {
-            Policy::ReadOnly => Gate::Deny("this session is read-only".into()),
-            Policy::Yolo => Gate::Allow,
-            Policy::Ask | Policy::AutoEdit => {
-                Gate::Ask(ApprovalKind::Shell, format!("Run: {}", arg("command")))
+        "run_shell" => {
+            let command = arg("command");
+            Gate::Ask {
+                kind: ApprovalKind::Shell,
+                summary: format!("Run: {command}"),
+                command: Some(command),
             }
-        },
+        }
         _ => Gate::Allow,
     }
 }
@@ -652,29 +631,26 @@ mod tests {
     }
 
     #[test]
-    fn policy_gates() {
+    fn gates() {
         let root = Path::new("/work/proj");
-        let w = json!({"path": "a.txt", "content": ""});
-        let sh = json!({"command": "ls"});
-        assert!(matches!(
-            gate("write_file", &w, root, Policy::Ask),
-            Gate::Ask(ApprovalKind::WriteInProject, _)
-        ));
-        assert_eq!(gate("write_file", &w, root, Policy::AutoEdit), Gate::Allow);
-        assert!(matches!(
-            gate("run_shell", &sh, root, Policy::AutoEdit),
-            Gate::Ask(ApprovalKind::Shell, _)
-        ));
-        assert!(matches!(
-            gate("run_shell", &sh, root, Policy::ReadOnly),
-            Gate::Deny(_)
-        ));
-        let outside = json!({"path": "../x", "content": ""});
-        assert!(matches!(
-            gate("write_file", &outside, root, Policy::Yolo),
-            Gate::Deny(_)
-        ));
-        assert_eq!(gate("read_file", &w, root, Policy::ReadOnly), Gate::Allow);
+        let kind = |path: &str| match gate("write_file", &json!({"path": path}), root) {
+            Gate::Ask { kind, .. } => Some(kind),
+            _ => None,
+        };
+        assert_eq!(kind("a.txt"), Some(ApprovalKind::WriteInProject));
+        assert_eq!(kind(".git/config"), Some(ApprovalKind::Other));
+        assert_eq!(kind("../x"), None);
+        let outside = gate("edit_file", &json!({"path": "../x"}), root);
+        assert!(matches!(outside, Gate::Deny(_)));
+        assert_eq!(
+            gate("run_shell", &json!({"command": "ls"}), root),
+            Gate::Ask {
+                kind: ApprovalKind::Shell,
+                summary: "Run: ls".into(),
+                command: Some("ls".into()),
+            }
+        );
+        assert_eq!(gate("read_file", &json!({"path": "a"}), root), Gate::Allow);
     }
 
     #[tokio::test]

@@ -16,6 +16,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 omni-core.workspace = true
+omni-policy.workspace = true
 omni-store.workspace = true
 omni-adapters.workspace = true
 omni-orchestrator.workspace = true

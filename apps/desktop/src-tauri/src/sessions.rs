@@ -8,7 +8,7 @@ use crate::AppState;
 use crate::commands::CmdResult;
 use omni_adapters::Detection;
 use omni_core::{ProviderId, Session, SessionId, SessionOptions, TaskId};
-use omni_orchestrator::{Envelope, StartRequest};
+use omni_orchestrator::{Envelope, PendingApproval, StartRequest};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -26,6 +26,16 @@ const MAX_BATCH: usize = 512;
 pub struct Subscriptions {
     next: AtomicU64,
     tasks: Mutex<HashMap<u64, JoinHandle<()>>>,
+}
+
+impl Subscriptions {
+    fn add(&self, task: JoinHandle<()>) -> u64 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+        tasks.retain(|_, t| !t.inner().is_finished());
+        tasks.insert(id, task);
+        id
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -180,15 +190,27 @@ pub fn attach_session(
         }
     });
 
-    let id = state.subscriptions.next.fetch_add(1, Ordering::Relaxed);
-    let mut tasks = state
-        .subscriptions
-        .tasks
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    tasks.retain(|_, t| !t.inner().is_finished());
-    tasks.insert(id, task);
-    Ok(id)
+    Ok(state.subscriptions.add(task))
+}
+
+/// Streams the approvals inbox: the full list now and after every change.
+/// Returns a subscription id for `detach_session`.
+#[tauri::command]
+pub fn watch_approvals(
+    state: State<'_, AppState>,
+    on_change: Channel<Vec<PendingApproval>>,
+) -> u64 {
+    let mut rx = state.manager.watch_approvals();
+    rx.mark_changed();
+    let task = tauri::async_runtime::spawn(async move {
+        while rx.changed().await.is_ok() {
+            let list = rx.borrow_and_update().clone();
+            if on_change.send(list).is_err() {
+                break; // webview went away
+            }
+        }
+    });
+    state.subscriptions.add(task)
 }
 
 #[tauri::command]

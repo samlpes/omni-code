@@ -69,6 +69,13 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE tasks ADD COLUMN target_branch TEXT;
     "#,
+    // 6: per-project permission policy (JSON-encoded omni_policy::ProjectPolicy)
+    r#"
+    CREATE TABLE policies (
+        project_id  TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        policy      TEXT NOT NULL
+    );
+    "#,
 ];
 
 pub fn run(conn: &mut Connection) -> rusqlite::Result<()> {

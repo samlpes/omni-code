@@ -18,6 +18,7 @@ use crate::process::{self, EVENT_BUFFER, Proc, exit_error};
 use crate::{AdapterError, AgentAdapter, AgentInput, AgentSession, Detection, SessionSpec};
 use async_trait::async_trait;
 use omni_core::{AgentEvent, ProviderId};
+use omni_policy::Preset;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
@@ -64,19 +65,27 @@ pub fn args(spec: &SessionSpec, thread: Option<&str>) -> Vec<String> {
     if let Some(m) = spec.model.as_deref().filter(|m| !m.is_empty()) {
         a.extend(["--model".into(), m.into()]);
     }
-    if let Some(s) = spec
-        .options
-        .permission_mode
-        .as_deref()
-        .filter(|s| !s.is_empty())
+    if let Some(m) = spec.options.permission_mode.as_deref()
+        && !m.is_empty()
     {
-        a.extend(["--sandbox".into(), s.into()]);
+        a.extend(["--sandbox".into(), sandbox(m).into()]);
     }
     if let Some(t) = thread {
         a.extend(["resume".into(), t.into()]);
     }
     a.push("-".into()); // prompt from stdin
     a
+}
+
+/// Codex cannot ask in exec mode, so its sandbox stands in for the policy.
+/// "Ask first" gets the strict end: what cannot be asked is not possible.
+fn sandbox(mode: &str) -> &str {
+    match Preset::parse(mode) {
+        Some(Preset::Ask | Preset::ReadOnly) => "read-only",
+        Some(Preset::AutoEdit) => "workspace-write",
+        Some(Preset::FullAuto) => "danger-full-access",
+        None => mode,
+    }
 }
 
 struct Turn {
@@ -212,7 +221,7 @@ mod tests {
         let spec = SessionSpec {
             model: Some("gpt-5-codex".into()),
             options: SessionOptions {
-                permission_mode: Some("workspace-write".into()),
+                permission_mode: Some("auto_edit".into()),
             },
             ..Default::default()
         };
@@ -224,5 +233,8 @@ mod tests {
             args(&SessionSpec::default(), Some("t1")).join(" "),
             "exec --json --skip-git-repo-check resume t1 -"
         );
+        assert_eq!(sandbox("ask"), "read-only");
+        assert_eq!(sandbox("full_auto"), "danger-full-access");
+        assert_eq!(sandbox("workspace-write"), "workspace-write");
     }
 }

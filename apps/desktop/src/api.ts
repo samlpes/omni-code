@@ -98,7 +98,7 @@ export type AgentEvent =
   | { type: "tool_call"; call_id: string; name: string; input: unknown }
   | { type: "tool_result"; call_id: string; output: string; is_error: boolean }
   | { type: "file_edit"; path: string; diff: string | null }
-  | { type: "approval_request"; request_id: string; kind: ApprovalKind; summary: string }
+  | { type: "approval_request"; request_id: string; kind: ApprovalKind; summary: string; command?: string; decided?: boolean }
   | { type: "approval_resolved"; request_id: string; approved: boolean }
   | ({ type: "usage" } & TokenUsage)
   | { type: "rate_limit"; message: string; resets_at: string | null }
@@ -107,6 +107,39 @@ export type AgentEvent =
   | { type: "exited"; code: number | null };
 
 export type ApprovalKind = "read" | "write_in_project" | "write_outside" | "shell" | "network" | "git_push" | "other";
+
+export type Preset = "ask" | "auto_edit" | "read_only" | "full_auto";
+export type Decision = "allow" | "ask" | "deny";
+
+/** Mirrors omni_policy::ProjectPolicy. */
+export interface ProjectPolicy {
+  preset: Preset;
+  overrides: Partial<Record<ApprovalKind, Decision>>;
+  allowed_commands: string[];
+}
+
+export const APPROVAL_LABEL: Record<ApprovalKind, string> = {
+  read: "Read",
+  write_in_project: "Edit project files",
+  write_outside: "Write outside the project",
+  shell: "Run command",
+  network: "Use the internet",
+  git_push: "Upload code (git push)",
+  other: "Other action",
+};
+
+/** A request waiting for the user, from any session. */
+export interface PendingApproval {
+  session_id: string;
+  request_id: string;
+  kind: ApprovalKind;
+  summary: string;
+  provider: ProviderId;
+  task_id: string;
+  task_title: string;
+  project_id: string;
+  project_name: string;
+}
 
 export interface Envelope {
   session_id: string;
@@ -179,6 +212,22 @@ export const api = {
   approveRequest: (sessionId: string, requestId: string, approved: boolean) =>
     invoke<void>("approve_request", { sessionId, requestId, approved }),
 
+  /** Streams every open request, now and after each change; returns a function that stops it. */
+  watchApprovals: async (onChange: (list: PendingApproval[]) => void) => {
+    const channel = new Channel<PendingApproval[]>();
+    let active = true;
+    channel.onmessage = (list) => {
+      if (active) onChange(list);
+    };
+    const subscription = await invoke<number>("watch_approvals", { onChange: channel });
+    return () => {
+      active = false;
+      invoke("detach_session", { subscription }).catch(() => {});
+    };
+  },
+  projectPolicy: (id: string) => invoke<ProjectPolicy>("get_project_policy", { id }),
+  saveProjectPolicy: (id: string, policy: ProjectPolicy) => invoke<void>("save_project_policy", { id, policy }),
+
   listEndpoints: () => invoke<EndpointView[]>("list_endpoints"),
   /** apiKey: undefined keeps the stored key, "" deletes it. */
   saveEndpoint: (endpoint: Endpoint, apiKey?: string) =>
@@ -220,69 +269,54 @@ export interface ModeChoice {
 export interface ProviderProfile {
   models: string[];
   modes: ModeChoice[];
-  defaultMode: string;
 }
 
-const API_MODES: ModeChoice[] = [
-  { label: "Ask first", value: "ask", hint: "Asks before writing files or running commands" },
-  { label: "Auto-edit", value: "auto_edit", hint: "Writes files freely; asks before commands" },
-  { label: "Full auto", value: "yolo", hint: "Never asks. Use with care" },
-  { label: "Read-only", value: "read_only", hint: "No writes, no commands" },
+/** Permission presets, the same for every agent that can ask. Mirrors omni_policy::Preset. */
+export const PRESETS: (ModeChoice & { value: Preset })[] = [
+  { label: "Ask first", value: "ask", hint: "Reads the project freely; asks before changing files or running commands" },
+  { label: "Auto-edit", value: "auto_edit", hint: "Edits project files freely; asks before commands and anything else" },
+  { label: "Read-only", value: "read_only", hint: "No file changes and no commands" },
+  { label: "Full auto", value: "full_auto", hint: "Never asks, except where the project's permissions say so. Use with care" },
 ];
+
+const PLAN: ModeChoice = { label: "Plan only", value: "plan", hint: "Analyzes and plans; no changes" };
+
+/** Codex cannot ask while it works, so its own sandbox sets the limits instead. */
+const CODEX_MODES: ModeChoice[] = [
+  { label: "Read-only", value: "read_only", hint: "Codex cannot ask for permission; here it can only read" },
+  {
+    label: "Auto-edit",
+    value: "auto_edit",
+    hint: "Codex cannot ask for permission; it edits files and runs commands inside the project's sandbox",
+  },
+  { label: "Full auto", value: "full_auto", hint: "No sandbox and no questions. Use with care" },
+];
+
+/** The mode preselected for a provider, given the project's preset. */
+export function defaultMode(modes: ModeChoice[], preset: Preset): string {
+  return modes.some((m) => m.value === preset) ? preset : (modes[0]?.value ?? "");
+}
 
 export function providerProfile(p: ProviderId, endpoints: Endpoint[]): ProviderProfile {
   switch (p.kind) {
     case "claude_code":
-      return {
-        models: ["opus", "sonnet", "haiku"],
-        defaultMode: "acceptEdits",
-        modes: [
-          { label: "Accept edits", value: "acceptEdits", hint: "File edits allowed; shell commands denied" },
-          { label: "Read-only (default)", value: "default", hint: "Reads allowed; edits and shell denied" },
-          { label: "Plan only", value: "plan", hint: "Analyze and plan, no changes" },
-          { label: "Bypass all", value: "bypassPermissions", hint: "Everything allowed, including shell. Use with care" },
-        ],
-      };
+      return { models: ["opus", "sonnet", "haiku"], modes: [...PRESETS, PLAN] };
     case "codex":
-      return {
-        models: ["gpt-5-codex", "gpt-5"],
-        defaultMode: "workspace-write",
-        modes: [
-          { label: "Workspace write", value: "workspace-write", hint: "Sandbox: edits and commands inside the project" },
-          { label: "Read-only", value: "read-only", hint: "Sandbox: read files only" },
-          { label: "Full access", value: "danger-full-access", hint: "No sandbox. Use with care" },
-        ],
-      };
+      return { models: ["gpt-5-codex", "gpt-5"], modes: CODEX_MODES };
     case "gemini":
       return {
         models: ["auto", "gemini-2.5-pro", "gemini-3-flash-preview", "gemini-3.5-flash"],
-        defaultMode: "default",
-        modes: [
-          { label: "Ask first", value: "default", hint: "Gemini asks; approve in the chat" },
-          { label: "Auto-edit", value: "autoEdit", hint: "Edits auto-approved; other tools ask" },
-          { label: "YOLO", value: "yolo", hint: "Everything auto-approved. Use with care" },
-          { label: "Plan only", value: "plan", hint: "Read-only" },
-        ],
+        modes: [...PRESETS, PLAN],
       };
     case "kimi":
       return {
         models: ["kimi-code/k3.1-pro", "kimi-code/k3.1-pro-highspeed", "kimi-code/kimi-for-coding"],
-        defaultMode: "default",
-        modes: [
-          { label: "Ask first", value: "default", hint: "Kimi asks; approve in the chat" },
-          { label: "Routine auto", value: "yolo", hint: "Routine actions auto-approved; risky ones ask" },
-          { label: "Never ask", value: "auto", hint: "Everything runs unattended. Use with care" },
-          { label: "Plan only", value: "plan", hint: "Read-only planning" },
-        ],
+        modes: [...PRESETS, PLAN],
       };
     case "open_ai_compat":
-      return {
-        models: endpoints.find((e) => e.name === p.endpoint)?.models ?? [],
-        defaultMode: "ask",
-        modes: API_MODES,
-      };
+      return { models: endpoints.find((e) => e.name === p.endpoint)?.models ?? [], modes: PRESETS };
     case "pty":
-      return { models: [], defaultMode: "", modes: [] };
+      return { models: [], modes: [] };
   }
 }
 

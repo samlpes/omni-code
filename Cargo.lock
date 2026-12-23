@@ -2705,6 +2705,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "omni-core",
+ "omni-policy",
  "omni-process",
  "serde",
  "serde_json",
@@ -2722,6 +2723,7 @@ dependencies = [
  "ignore",
  "omni-adapters",
  "omni-core",
+ "omni-policy",
  "omni-process",
  "regex",
  "reqwest 0.12.28",
@@ -2751,6 +2753,7 @@ dependencies = [
  "omni-agentloop",
  "omni-core",
  "omni-orchestrator",
+ "omni-policy",
  "omni-pty",
  "omni-store",
  "omni-workspace",
@@ -2771,6 +2774,7 @@ version = "0.1.0"
 dependencies = [
  "omni-adapters",
  "omni-core",
+ "omni-policy",
  "omni-store",
  "omni-workspace",
  "serde",
@@ -2778,6 +2782,16 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "omni-policy"
+version = "0.1.0"
+dependencies = [
+ "omni-core",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2804,6 +2818,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "omni-core",
+ "omni-policy",
  "rusqlite",
  "serde_json",
  "tempfile",

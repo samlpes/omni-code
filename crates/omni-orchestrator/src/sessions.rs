@@ -8,15 +8,16 @@
 
 use omni_adapters::{AgentAdapter, AgentInput, AgentSession, Detection, SessionSpec};
 use omni_core::{
-    AgentEvent, Isolation, Project, ProjectId, ProviderId, Session, SessionId, SessionOptions,
-    SessionStatus, Task, TaskId, TaskStatus,
+    AgentEvent, ApprovalKind, Isolation, Project, ProjectId, ProviderId, Session, SessionId,
+    SessionOptions, SessionStatus, Task, TaskId, TaskStatus,
 };
+use omni_policy::{Decision, Preset};
 use omni_store::{Store, StoreError};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 const STREAM_CAPACITY: usize = 4096;
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,6 +67,8 @@ struct Shared {
     adapters: Mutex<HashMap<ProviderId, Arc<dyn AgentAdapter>>>,
     workspace: omni_workspace::Workspace,
     state: Mutex<State>,
+    /// Every open request, oldest first.
+    approvals: watch::Sender<Vec<PendingApproval>>,
 }
 
 #[derive(Default)]
@@ -76,6 +79,20 @@ struct State {
     streams: HashMap<SessionId, Arc<SessionStream>>,
     stopping: HashSet<SessionId>,
     next_generation: u64,
+}
+
+/// A request the policy left to the user, with what the inbox shows about it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PendingApproval {
+    pub session_id: SessionId,
+    pub request_id: String,
+    pub kind: ApprovalKind,
+    pub summary: String,
+    pub provider: ProviderId,
+    pub task_id: TaskId,
+    pub task_title: String,
+    pub project_id: ProjectId,
+    pub project_name: String,
 }
 
 struct Live {
@@ -112,6 +129,7 @@ impl SessionManager {
                 adapters: Mutex::new(adapters),
                 workspace: Default::default(),
                 state: Mutex::default(),
+                approvals: watch::Sender::default(),
             }),
         }
     }
@@ -245,6 +263,11 @@ impl SessionManager {
                 approved,
             },
         )
+    }
+
+    /// Every request waiting for the user, across all sessions.
+    pub fn watch_approvals(&self) -> watch::Receiver<Vec<PendingApproval>> {
+        self.shared.approvals.subscribe()
     }
 
     /// Stops the current turn; the agent stays alive.
@@ -405,13 +428,7 @@ impl SessionManager {
             );
             generation
         };
-        tokio::spawn(pump(
-            shared.clone(),
-            session.id,
-            session.task_id,
-            generation,
-            events,
-        ));
+        tokio::spawn(pump(shared.clone(), session.clone(), generation, events));
         Ok(())
     }
 }
@@ -476,6 +493,84 @@ impl Shared {
         });
     }
 
+    /// Lets the policy answer an approval request, or puts it in the inbox.
+    /// Returns the event to log and the policy's answer, if it gave one.
+    fn review(&self, session: &Session, ev: AgentEvent) -> (AgentEvent, Option<AgentInput>) {
+        let AgentEvent::ApprovalRequest {
+            request_id,
+            mut kind,
+            summary,
+            command,
+            ..
+        } = ev
+        else {
+            return (ev, None);
+        };
+        if kind == ApprovalKind::Shell {
+            kind = omni_policy::command_kind(command.as_deref().unwrap_or(&summary));
+        }
+        let context = self
+            .store
+            .get_task(session.task_id)
+            .and_then(|t| Ok((self.store.get_project(t.project_id)?, t)));
+        let decision = match &context {
+            Ok((project, _)) => match self.store.project_policy(project.id) {
+                Ok(policy) => policy.decide(
+                    Preset::of_session(session.options.permission_mode.as_deref()),
+                    kind,
+                    command.as_deref(),
+                ),
+                Err(e) => {
+                    tracing::error!("cannot read the project policy, asking: {e}");
+                    Decision::Ask
+                }
+            },
+            Err(_) => Decision::Ask,
+        };
+        let decided = match decision {
+            Decision::Allow => Some(true),
+            Decision::Deny => Some(false),
+            Decision::Ask => None,
+        };
+        if decided.is_none()
+            && let Ok((project, task)) = context
+        {
+            let pending = PendingApproval {
+                session_id: session.id,
+                request_id: request_id.clone(),
+                kind,
+                summary: summary.clone(),
+                provider: session.provider.clone(),
+                task_id: task.id,
+                task_title: task.title,
+                project_id: project.id,
+                project_name: project.name,
+            };
+            self.approvals.send_modify(|a| a.push(pending));
+        }
+        let answer = decided.map(|approved| AgentInput::Approve {
+            request_id: request_id.clone(),
+            approved,
+        });
+        let event = AgentEvent::ApprovalRequest {
+            request_id,
+            kind,
+            summary,
+            command,
+            decided,
+        };
+        (event, answer)
+    }
+
+    /// Takes answered requests out of the inbox: one, or all of a session's.
+    fn close_approvals(&self, session: SessionId, request: Option<&str>) {
+        self.approvals.send_if_modified(|a| {
+            let before = a.len();
+            a.retain(|p| p.session_id != session || request.is_some_and(|r| r != p.request_id));
+            a.len() != before
+        });
+    }
+
     fn set_task_status(&self, id: TaskId, status: TaskStatus) {
         if let Err(e) = self.store.set_task_status(id, status) {
             tracing::error!(%id, "failed to update task status: {e}");
@@ -491,14 +586,18 @@ impl Shared {
 
 async fn pump(
     shared: Arc<Shared>,
-    session_id: SessionId,
-    task_id: TaskId,
+    session: Session,
     generation: u64,
     mut events: mpsc::Receiver<AgentEvent>,
 ) {
+    let (session_id, task_id) = (session.id, session.task_id);
     let mut exit_code = None;
     while let Some(ev) = events.recv().await {
+        let (ev, answer) = shared.review(&session, ev);
         match &ev {
+            AgentEvent::ApprovalResolved { request_id, .. } => {
+                shared.close_approvals(session_id, Some(request_id));
+            }
             AgentEvent::Done { .. } => {
                 let mut st = shared.state();
                 if let Some(l) = st.live.get_mut(&session_id)
@@ -515,6 +614,14 @@ async fn pump(
         }
         let exited = matches!(ev, AgentEvent::Exited { .. });
         shared.record(session_id, ev);
+        if let Some(answer) = answer {
+            let st = shared.state();
+            if let Some(l) = st.live.get(&session_id)
+                && l.generation == generation
+            {
+                let _ = l.input.send(answer);
+            }
+        }
         if exited {
             break;
         }
@@ -538,6 +645,7 @@ async fn pump(
             },
         );
         st.live.remove(&session_id);
+        shared.close_approvals(session_id, None);
         (clean, st.others_busy(task_id, session_id))
     };
     if others_busy {

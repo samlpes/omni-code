@@ -96,7 +96,7 @@ async fn start_stream_persist_stop_resume() {
             provider: None,
             model: Some("haiku".into()),
             options: SessionOptions {
-                permission_mode: Some("acceptEdits".into()),
+                permission_mode: Some("auto_edit".into()),
             },
         })
         .await
@@ -172,7 +172,7 @@ async fn start_stream_persist_stop_resume() {
     // (detect_all ran `--version` once; skip it)
     let runs: Vec<_> = args.lines().filter(|l| l.starts_with("-p")).collect();
     assert_eq!(runs.len(), 2, "one process per launch: {args}");
-    assert!(runs[0].contains("--model haiku --permission-mode acceptEdits"));
+    assert!(runs[0].contains("--model haiku --permission-prompt-tool stdio"));
     assert!(!runs[0].contains("--resume"));
     assert!(runs[1].ends_with("--resume 81e4cbd0-ffe5-4a98-a79d-507574bce376"));
 
@@ -379,4 +379,111 @@ async fn a_task_stays_running_until_all_its_sessions_are_done() {
         status() == TaskStatus::AwaitingReview
     })
     .await;
+}
+
+/// A `claude` that asks to run one command per message and waits for the answer.
+fn asking_claude(dir: &Path) -> std::path::PathBuf {
+    let script = dir.join("asking");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+n=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"user"'*)
+      n=$((n+1))
+      case "$line" in *PUSH*) c='git push' ;; *) c='cargo test' ;; esac
+      echo '{"type":"control_request","request_id":"r'$n'","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"'$c'"}}}' ;;
+    *control_response*)
+      case "$line" in *'"allow"'*) a=allowed ;; *) a=denied ;; esac
+      echo '{"type":"result","result":"'$a'"}' ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_policy_answers_and_the_inbox_gets_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let adapter: Arc<dyn AgentAdapter> =
+        Arc::new(ClaudeAdapter::with_binary(asking_claude(dir.path())));
+    let mgr = SessionManager::new(store.clone(), vec![adapter]);
+    let project = store.add_project("p", dir.path()).unwrap();
+    let task = store
+        .create_task(project.id, "t", "go", None, Isolation::InPlace)
+        .unwrap();
+    let inbox = mgr.watch_approvals();
+    let start = StartRequest {
+        task_id: task.id,
+        ..Default::default()
+    };
+    let session = mgr.start(start).await.unwrap();
+    let answers = || -> Vec<String> {
+        let events = store.list_events(session.id).unwrap();
+        events
+            .into_iter()
+            .filter_map(|(_, e)| match e {
+                AgentEvent::Done { summary } => summary,
+                _ => None,
+            })
+            .collect()
+    };
+
+    // "Ask first": the request waits in the inbox until the user answers.
+    wait_until("the request", || inbox.borrow().len() == 1).await;
+    let pending = inbox.borrow()[0].clone();
+    assert_eq!(pending.summary, "Run: cargo test");
+    assert_eq!((pending.task_id, pending.project_id), (task.id, project.id));
+    mgr.approve(session.id, pending.request_id, true).unwrap();
+    wait_until("turn 1", || answers() == ["allowed"]).await;
+    assert!(inbox.borrow().is_empty());
+
+    // A policy change applies to the running session, without asking.
+    let policy = omni_policy::ProjectPolicy {
+        allowed_commands: vec!["cargo test".into()],
+        overrides: [(
+            omni_core::ApprovalKind::GitPush,
+            omni_policy::Decision::Deny,
+        )]
+        .into(),
+        ..Default::default()
+    };
+    store.save_project_policy(project.id, &policy).unwrap();
+    mgr.send(session.id, "again".into()).await.unwrap();
+    wait_until("turn 2", || answers() == ["allowed", "allowed"]).await;
+    mgr.send(session.id, "PUSH".into()).await.unwrap();
+    wait_until("turn 3", || answers().len() == 3).await;
+    assert_eq!(answers()[2], "denied");
+    assert!(inbox.borrow().is_empty());
+    let decided: Vec<_> = store
+        .list_events(session.id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, e)| match e {
+            AgentEvent::ApprovalRequest { decided, kind, .. } => Some((kind, decided)),
+            _ => None,
+        })
+        .collect();
+    use omni_core::ApprovalKind::{GitPush, Shell};
+    assert_eq!(
+        decided,
+        [(Shell, None), (Shell, Some(true)), (GitPush, Some(false))]
+    );
+
+    // Requests of an ended session leave the inbox.
+    store
+        .save_project_policy(project.id, &Default::default())
+        .unwrap();
+    mgr.send(session.id, "more".into()).await.unwrap();
+    wait_until("the last request", || inbox.borrow().len() == 1).await;
+    assert!(
+        mgr.stop_and_wait(&[session.id], Duration::from_secs(10))
+            .await
+    );
+    assert!(inbox.borrow().is_empty());
 }

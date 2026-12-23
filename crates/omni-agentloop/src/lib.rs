@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
-use tools::{Gate, Policy};
+use tools::Gate;
 
 /// Tool rounds per user message before the loop stops itself.
 const MAX_STEPS: usize = 50;
@@ -112,7 +112,6 @@ impl AgentAdapter for ApiAdapter {
             endpoint: self.endpoint.name.clone(),
             key: (self.keys)(&self.endpoint.name),
             model,
-            policy: Policy::parse(spec.options.permission_mode.as_deref()),
             root: spec.cwd.clone(),
             client: self.client.clone(),
             events: events_tx,
@@ -134,7 +133,6 @@ struct Shared {
     endpoint: String,
     key: Option<String>,
     model: String,
-    policy: Policy,
     root: PathBuf,
     client: reqwest::Client,
     events: mpsc::Sender<AgentEvent>,
@@ -348,14 +346,18 @@ async fn run_call(shared: &Shared, call: &api::Call) -> String {
         shared.emit(result(msg.clone(), true)).await;
         return msg;
     }
-    match tools::gate(&call.name, &args, &shared.root, shared.policy) {
+    match tools::gate(&call.name, &args, &shared.root) {
         Gate::Allow => {}
         Gate::Deny(why) => {
             let msg = format!("Not allowed: {why}.");
             shared.emit(result(msg.clone(), true)).await;
             return msg;
         }
-        Gate::Ask(kind, summary) => {
+        Gate::Ask {
+            kind,
+            summary,
+            command,
+        } => {
             let (tx, rx) = oneshot::channel();
             let request_id = format!("{}:{}", shared.endpoint, call.id);
             shared.approvals().insert(request_id.clone(), tx);
@@ -364,6 +366,8 @@ async fn run_call(shared: &Shared, call: &api::Call) -> String {
                     request_id: request_id.clone(),
                     kind,
                     summary,
+                    command,
+                    decided: None,
                 })
                 .await;
             let approved = rx.await.unwrap_or(false);

@@ -13,6 +13,7 @@ omni-core = { path = "crates/omni-core" }
 omni-store = { path = "crates/omni-store" }
 omni-adapters = { path = "crates/omni-adapters" }
 omni-agentloop = { path = "crates/omni-agentloop" }
+omni-policy = { path = "crates/omni-policy" }
 omni-process = { path = "crates/omni-process" }
 omni-pty = { path = "crates/omni-pty" }
 omni-orchestrator = { path = "crates/omni-orchestrator" }

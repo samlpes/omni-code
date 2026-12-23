@@ -3,4 +3,4 @@
 
 mod sessions;
 
-pub use sessions::{Envelope, OrchestratorError, SessionManager, StartRequest};
+pub use sessions::{Envelope, OrchestratorError, PendingApproval, SessionManager, StartRequest};

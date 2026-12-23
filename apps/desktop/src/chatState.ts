@@ -21,8 +21,8 @@ export type ChatItem =
       requestId: string;
       approvalKind: ApprovalKind;
       summary: string;
-      /** `expired`: the agent process ended before it was answered. */
-      state: "pending" | "approved" | "denied" | "expired";
+      /** `expired`: the agent process ended before it was answered. `blocked`: denied by the policy. */
+      state: "pending" | "approved" | "denied" | "expired" | "blocked";
     }
   | { kind: "edit"; key: string; path: string; diff: string | null }
   | { kind: "notice"; key: string; tone: "info" | "warn" | "error"; text: string };
@@ -115,13 +115,14 @@ function applyOne(s: ChatState, env: Envelope) {
       s.streamThinking = "";
       break;
     case "approval_request":
+      if (ev.decided === true) break; // allowed by the policy: the tool card says it all
       s.items.push({
         kind: "approval",
         key,
         requestId: ev.request_id,
         approvalKind: ev.kind,
         summary: ev.summary,
-        state: "pending",
+        state: ev.decided === false ? "blocked" : "pending",
       });
       break;
     case "approval_resolved": {

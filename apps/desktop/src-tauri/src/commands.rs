@@ -2,6 +2,7 @@
 
 use crate::AppState;
 use omni_core::{Isolation, Project, ProjectId, ProviderId, Task};
+use omni_policy::ProjectPolicy;
 use serde::{Serialize, Serializer};
 use std::path::PathBuf;
 use tauri::State;
@@ -73,6 +74,21 @@ pub async fn remove_project(state: State<'_, AppState>, id: ProjectId) -> CmdRes
     let root = state.store().get_project(id)?.root;
     state.terminals.close_under(&root);
     Ok(state.manager.remove_project(id).await?)
+}
+
+#[tauri::command]
+pub fn get_project_policy(state: State<'_, AppState>, id: ProjectId) -> CmdResult<ProjectPolicy> {
+    Ok(state.store().project_policy(id)?)
+}
+
+/// Applies to running sessions too, from their next request on.
+#[tauri::command]
+pub fn save_project_policy(
+    state: State<'_, AppState>,
+    id: ProjectId,
+    policy: ProjectPolicy,
+) -> CmdResult<()> {
+    Ok(state.store().save_project_policy(id, &policy)?)
 }
 
 #[tauri::command]

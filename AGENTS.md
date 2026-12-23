@@ -4,9 +4,9 @@
 
 Omni-Code is a cross-platform desktop workbench for running Claude Code, Codex, Gemini, Kimi, and OpenAI-compatible API providers (DeepSeek, OpenRouter, Ollama, and others) behind one Rust engine. The user chooses the subscription or model for each task.
 
-Milestones M0 (scaffold) and M1 (Claude Code streaming chat) are implemented. The UI supports projects, tasks, multiple sessions per task, provider detection, live Claude chat, queued follow-ups, interruption, stopping/resuming conversations, tool-call rendering, and token/cost display. Worktree tasks run in dedicated per-task Git worktrees and have a Changes review tab with clean-only merge; discard, conflict resolution, and automatic recovery remain M3 work.
+Milestones M0 (scaffold) and M1 (Claude Code streaming chat) are implemented. The UI supports projects, tasks, multiple sessions per task, provider detection, live Claude chat, queued follow-ups, interruption, stopping/resuming conversations, tool-call rendering, and token/cost display. Worktree tasks run in dedicated per-task Git worktrees and have a Changes review tab with clean-only merge; changes can be saved, merged, discarded and cleaned up in the app.
 
-M2 provider support is integrated across the desktop shell and React frontend: Claude, Codex, shared ACP (Gemini/Kimi), configured OpenAI-compatible API adapters, endpoint/keyring settings, and unmanaged PTY terminals are available. Unified policy UI, worktree discard/conflict resolution, routing, memory, and advanced orchestration remain roadmap work.
+M2 provider support is integrated across the desktop shell and React frontend: Claude, Codex, shared ACP (Gemini/Kimi), configured OpenAI-compatible API adapters, endpoint/keyring settings, and unmanaged PTY terminals are available. M3 adds the unified permission policy and approvals inbox. Routing, memory, and advanced orchestration remain roadmap work.
 
 The stack is Rust 2024 with Tokio, Tauri v2, React 19, TypeScript, and Vite. SQLite is embedded through `rusqlite` (bundled SQLite), and serde defines the IPC/persistence formats.
 
@@ -19,6 +19,8 @@ crates/omni-core/                  Shared domain types and normalized agent even
 crates/omni-store/                 SQLite store and forward-only migrations
 crates/omni-adapters/              AgentAdapter contract and CLI protocol adapters
 crates/omni-agentloop/             OpenAI-compatible API loop and built-in tools
+crates/omni-policy/                Permission presets, project policy, and evaluation
+crates/omni-process/               Whole-process-tree spawn and kill
 crates/omni-pty/                   Raw unmanaged pseudo-terminal sessions
 crates/omni-workspace/             Per-task Git worktree creation, review, and safe merge
 crates/omni-orchestrator/          Session lifecycle, persistence, and event broadcast
@@ -27,6 +29,10 @@ apps/desktop/
   src/App.tsx                      Project/task navigation and provider detection
   src/TaskView.tsx                 Session tabs and launcher
   src/Chat.tsx                     Streaming chat and tool-call UI
+  src/Review.tsx                   Changes tab: save, merge, discard, clean up
+  src/Approvals.tsx                Approvals inbox
+  src/Permissions.tsx              Project permission editor
+  src/terminals.ts                 Terminal state kept outside React
   src/chatState.ts                 Pure reducer for history/live event batches
   src/chatState.test.ts            Vitest reducer tests
   src/api.ts                       Typed Tauri wrappers and TS mirrors of Rust types
@@ -80,7 +86,7 @@ The Cargo workspace uses resolver 3 and includes `crates/*` plus `apps/desktop/s
 - `AgentAdapter` provides `detect` and `start`; `AgentSession` contains an input sender and event receiver. Inputs cover user messages, interruption, approval answers, and shutdown.
 - `process.rs` is the shared newline-JSON stdio driver. Protocol implementations are synchronous state machines, while the driver owns spawning, stdin/stdout, a bounded stderr tail, kill-on-shutdown/drop, and the final `Exited` event.
 - `claude/` runs one long-lived `claude -p --input-format stream-json --output-format stream-json --include-partial-messages` process per launch. It sends messages and interrupt control requests over stdin and resumes with `--resume <native id>`. `$OMNI_CLAUDE_BIN` overrides the executable.
-- `codex/` runs `codex exec --json` once per queued turn, using `codex exec resume <thread id>` for continuation. `$OMNI_CODEX_BIN` overrides the executable. Its fixture is based on the documented format; replace/check it against a real recording before relying on protocol details.
+- `codex/` runs `codex exec --json` once per queued turn, using `codex exec resume <thread id>` for continuation. `$OMNI_CODEX_BIN` overrides the executable. Its fixture is based on the documented format; replace/check it against a real recording before relying on protocol details. Presets map to `--sandbox`; it cannot ask mid-turn.
 - `acp/` shares JSON-RPC handshake, prompt, streaming, tool, permission, cancellation, and resume logic between Gemini (`gemini --acp`) and Kimi (`kimi acp`). Binary overrides are `$OMNI_GEMINI_BIN` and `$OMNI_KIMI_BIN`.
 - Parse into `serde_json::Value` where protocols evolve so unknown fields and event types can be ignored safely. Keep provider-native shapes out of the UI, store, and orchestrator.
 
@@ -89,7 +95,7 @@ The Cargo workspace uses resolver 3 and includes `crates/*` plus `apps/desktop/s
 - `ApiAdapter` implements `AgentAdapter` for OpenAI-compatible Chat Completions endpoints. `api.rs` streams SSE text/reasoning/tool-call deltas and usage through `reqwest`; each SSE line is capped at 1 MiB before buffering to reject malformed responses without unbounded memory growth. The first configured model is the default when no session model is supplied.
 - `history.rs` rebuilds API message history from persisted `AgentEvent`s on resume and inserts placeholder tool results for calls interrupted before completion.
 - `tools.rs` defines `read_file`, `list_dir`, `search`, `write_file`, `edit_file`, and `run_shell`. File paths are confined to the session root, searches respect `.gitignore`, and outputs are bounded.
-- The interim API policy modes are `ask` (default), `auto_edit`, `yolo`, and `read_only`; writes and shell commands are gated, with approval responses delivered through `AgentInput::Approve`. This is replaced by the unified M3 policy layer.
+- `gate` classifies each tool call with `omni-policy`; anything not plainly allowed or denied becomes an `ApprovalRequest`, answered through `AgentInput::Approve`.
 - `KeyLookup` is a callback so the desktop can retrieve endpoint keys from the OS keyring without storing them in `Endpoint` or SQLite. Do not replace this with keys in endpoint configuration.
 - `tests/api_loop.rs` uses a local mock HTTP server and temporary project directories to exercise streaming, tool rounds, approvals, interruption, history, and error/rate-limit handling without a real provider.
 
@@ -104,11 +110,16 @@ The Cargo workspace uses resolver 3 and includes `crates/*` plus `apps/desktop/s
 - `Workspace::prepare` creates `<repo>/.omni/worktrees/<task-id>` from committed `HEAD` on branch `omni/<task-id>` using the Git CLI. A newly created worktree returns its base commit and original target branch for one-time persistence on `Task`; existing values are never overwritten. New worktrees require a branch, not detached HEAD.
 - Preparation, review, and merge share an async mutex. Symlinked/non-directory paths are rejected; unrelated or stale worktrees produce errors rather than destructive repair.
 - `Workspace::review` compares the recorded base with committed, staged, unstaged, and non-ignored untracked files. Git output is capped at 1 MiB while reading, external diff/textconv helpers are disabled, and truncation is explicit. Legacy worktrees without a base cannot be reviewed safely.
-- `Workspace::merge` requires clean source and target checkouts, the original target branch, valid base ancestry, no existing merge, and no live managed task sessions (checked by the desktop command). It uses `--no-ff --no-edit`, treats already merged as a no-op, and aborts a conflicted merge it created. It never auto-commits, stashes, pushes, or deletes the task worktree/branch.
-- Never use force, reset, prune, or automatic deletion here. Existing task edits and branches are preserved. Real temporary-Git-repository tests cover creation, concurrent/idempotent reuse, local-edit preservation, complete reviews, clean/dirty merges, wrong branches, ancestry, conflict abort, and output limits.
+- `Workspace::merge` requires clean source and target checkouts, the original target branch, valid base ancestry, no existing merge, and no live managed task sessions (checked by the desktop command). It uses `--no-ff --no-edit`, treats already merged as a no-op, and aborts a conflicted merge it created. It never auto-commits, stashes or pushes. `commit` saves all changes in the task worktree only. `discard` permanently deletes the task's worktree and branch (the UI confirms first; the task becomes Cancelled and can't restart). `clean_up` removes a merged task's worktree and branch with Git's non-forced removal. A conflicted merge is aborted and returns the conflicting files, which the UI can hand to the agent to resolve in its own copy.
+- Never use reset, prune, or automatic deletion here; only the confirmed `discard` may drop unmerged work. Existing task edits and branches are preserved. Real temporary-Git-repository tests cover creation, concurrent/idempotent reuse, local-edit preservation, complete reviews, clean/dirty merges, wrong branches, ancestry, conflict abort, and output limits.
+
+### `omni-policy`
+
+- `Preset` (`ask`, `auto_edit`, `read_only`, `full_auto`), `Decision` (`allow`/`ask`/`deny`) and `ProjectPolicy` (preset for new sessions, per-`ApprovalKind` overrides, allowed commands). `decide` gives the answer; allowed commands never match a line with shell chaining or substitution. Writes to `.git`, `.omni` and agent config folders count as `Other`, so auto-edit still asks. Policies live in SQLite (`policies` table), never in the project, so an agent can't grant itself permissions.
 
 ### `omni-orchestrator`
 
+- Every `ApprovalRequest` passes through the policy: allow/deny is answered at once and logged with `decided`, and only `ask` reaches the user. Open requests from all sessions are published by `watch_approvals`. Policy edits apply to running sessions.
 - `SessionManager` is a clonable `Arc`-based owner of adapters, live inputs, broadcast streams, and the store.
 - One pump task per running process appends non-delta events to SQLite, which assigns zero-based per-session `seq`, then broadcasts persisted and ephemeral events. A per-session recording mutex keeps append and broadcast in the same order across concurrent producers.
 - Run-generation numbers prevent an old process's pump from overwriting state for a newer run of the same session.
@@ -119,7 +130,7 @@ The Cargo workspace uses resolver 3 and includes `crates/*` plus `apps/desktop/s
 ### `omni-store`
 
 - Migrations are SQL strings in `src/migrations.rs`, tracked with `PRAGMA user_version` and applied transactionally. Append migrations; never edit a shipped migration.
-- Schema 1 creates `projects`, `tasks`, `sessions`, and `events`; schema 2 adds JSON-encoded session launch options; schema 3 adds OpenAI-compatible endpoint metadata (never API keys); schema 4 adds nullable task worktree base commits; schema 5 adds nullable original target branches.
+- Schema 1 creates `projects`, `tasks`, `sessions`, and `events`; schema 2 adds JSON-encoded session launch options; schema 3 adds OpenAI-compatible endpoint metadata (never API keys); schema 4 adds nullable task worktree base commits; schema 5 adds nullable original target branches; schema 6 adds per-project permission policies.
 - `append_event` returns a zero-based per-session sequence number and asserts that deltas are not persisted. `list_events` returns `(seq, event)` pairs.
 - Timestamps are UTC RFC 3339 strings with microsecond precision. IDs, enum values, paths, options, and event payloads use text/JSON columns.
 - Row-mapping closures extract raw optional strings; parsing happens outside the rusqlite closure so malformed values become `StoreError` values.
@@ -215,7 +226,7 @@ This applies only to communication. Code, code comments, commit messages, and te
 ## Security and data-handling conventions
 
 - Endpoint API keys are stored through the `keyring` crate in the OS keyring (Keychain, Credential Manager, or Secret Service), under service `dev.omnicode.desktop` and account `endpoint:<name>`. SQLite stores only endpoint metadata and `has_key` is reported separately. Never put keys in SQLite, source control, fixtures, or logs. CLI authentication remains with each vendor CLI.
-- Current session permission modes are provider-native interim settings. Claude's `bypassPermissions` allows all operations, including shell; do not silently select permissive modes. The unified policy/approval layer arrives in M3.
+- Session permission modes are `omni-policy` presets (plus native `plan`). `full_auto` never asks; do not silently select permissive modes. Claude may still run what the user's own Claude settings allow without asking the app.
 - The main window currently has `core:default`, `opener:default`, and `dialog:allow-open` permissions. Grant only permissions required by new features.
 - `tauri.conf.json` currently sets `security.csp` to `null`; reassess this before introducing remote or untrusted frontend content.
 - Project paths supplied to `add_project` are validated as directories and canonicalized. Preserve cross-platform path handling, including Windows verbatim-path normalization.
@@ -223,7 +234,7 @@ This applies only to communication. Code, code comments, commit messages, and te
 
 ## Planned architecture and invariants
 
-The remaining roadmap is M3 worktree discard/conflict resolution and unified permissions/approvals → M4 usage/quota tracking and rule-based routing/fallback → M5 project memory, handoff packets, and built-in MCP server → M6 lead-agent delegation and parallel race/compare → M7 packaging.
+The remaining roadmap is M4 usage/quota tracking and rule-based routing/fallback → M5 project memory, handoff packets, and built-in MCP server → M6 lead-agent delegation and parallel race/compare → M7 packaging.
 
 When implementing roadmap items:
 

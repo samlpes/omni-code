@@ -48,6 +48,12 @@ pub enum AgentEvent {
         request_id: String,
         kind: ApprovalKind,
         summary: String,
+        /// The exact shell command, when the request is about one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        /// Set if the policy answered instead of the user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decided: Option<bool>,
     },
     /// An approval request was answered (or cancelled, `approved: false`).
     ApprovalResolved {
@@ -104,7 +110,7 @@ impl AgentEvent {
 }
 
 /// Permission categories understood by the unified policy layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalKind {
     Read,
@@ -148,5 +154,12 @@ mod tests {
         assert_eq!(v["type"], "usage");
         assert_eq!(v["input_tokens"], 3);
         assert_eq!(u.kind(), "usage");
+    }
+
+    #[test]
+    fn reads_approval_requests_logged_before_the_policy_fields() {
+        let old = r#"{"type":"approval_request","request_id":"r","kind":"shell","summary":"ls"}"#;
+        let e: AgentEvent = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&e).unwrap(), old);
     }
 }

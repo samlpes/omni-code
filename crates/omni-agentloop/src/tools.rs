@@ -1,11 +1,15 @@
-//! The tools the built-in agent can call, their JSON schemas, the interim
-//! permission policy (replaced by the unified policy layer in M3) and their
-//! execution. Every path is confined to the session's working directory.
+//! The tools the built-in agent can call, their JSON schemas, which of
+//! them need approval, and their execution. Every path is confined to the session's working directory.
 
 use omni_core::{AgentEvent, ApprovalKind};
+use omni_process::Tree;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 const MAX_OUTPUT: usize = 60_000;
 const MAX_READ_LINES: usize = 2_000;
@@ -13,35 +17,16 @@ const MAX_READ_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_MATCHES: usize = 200;
 const MAX_LIST: usize = 500;
 
-/// Interim permission policy, chosen per session (`SessionOptions::permission_mode`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Policy {
-    /// Ask before writing files or running commands.
-    Ask,
-    /// Write files freely, ask before commands.
-    AutoEdit,
-    /// Never ask.
-    Yolo,
-    /// No writes, no commands.
-    ReadOnly,
-}
-
-impl Policy {
-    pub fn parse(mode: Option<&str>) -> Self {
-        match mode {
-            Some("auto_edit") => Self::AutoEdit,
-            Some("yolo") => Self::Yolo,
-            Some("read_only") => Self::ReadOnly,
-            _ => Self::Ask,
-        }
-    }
-}
-
 /// Whether a call may run.
 #[derive(Debug, PartialEq)]
 pub enum Gate {
     Allow,
-    Ask(ApprovalKind, String),
+    /// The policy layer or the user decides.
+    Ask {
+        kind: ApprovalKind,
+        summary: String,
+        command: Option<String>,
+    },
     Deny(String),
 }
 
@@ -109,38 +94,37 @@ pub fn definitions() -> Value {
     ])
 }
 
-/// Decides whether a call needs approval under `policy`.
-pub fn gate(name: &str, args: &Value, root: &Path, policy: Policy) -> Gate {
+/// Decides whether a call needs approval. Reads are confined to the project
+/// and always allowed; writes outside it are impossible.
+pub fn gate(name: &str, args: &Value, root: &Path) -> Gate {
     let arg = |k: &str| args[k].as_str().unwrap_or_default().to_string();
     match name {
         "write_file" | "edit_file" => {
-            if resolve(root, &arg("path")).is_err() {
-                return Gate::Deny(format!("{} is outside the project", arg("path")));
-            }
-            match policy {
-                Policy::ReadOnly => Gate::Deny("this session is read-only".into()),
-                Policy::Ask => Gate::Ask(
-                    ApprovalKind::WriteInProject,
-                    format!(
-                        "{} {}",
+            let path = arg("path");
+            match omni_policy::write_kind(&path, root) {
+                ApprovalKind::WriteOutside => Gate::Deny(format!("{path} is outside the project")),
+                kind => Gate::Ask {
+                    kind,
+                    summary: format!(
+                        "{} {path}",
                         if name == "write_file" {
                             "Write"
                         } else {
                             "Edit"
-                        },
-                        arg("path")
+                        }
                     ),
-                ),
-                Policy::AutoEdit | Policy::Yolo => Gate::Allow,
+                    command: None,
+                },
             }
         }
-        "run_shell" => match policy {
-            Policy::ReadOnly => Gate::Deny("this session is read-only".into()),
-            Policy::Yolo => Gate::Allow,
-            Policy::Ask | Policy::AutoEdit => {
-                Gate::Ask(ApprovalKind::Shell, format!("Run: {}", arg("command")))
+        "run_shell" => {
+            let command = arg("command");
+            Gate::Ask {
+                kind: ApprovalKind::Shell,
+                summary: format!("Run: {command}"),
+                command: Some(command),
             }
-        },
+        }
         _ => Gate::Allow,
     }
 }
@@ -168,12 +152,28 @@ impl Outcome {
     }
 }
 
-pub async fn execute(name: &str, args: &Value, root: &Path) -> Outcome {
+/// Programs that shell commands left running in the background. They may
+/// outlive their command, but are killed when the session (this value) ends.
+#[derive(Default)]
+pub struct Background(Mutex<Vec<Tree>>);
+
+impl Background {
+    fn keep(&self, tree: Tree) {
+        let mut trees = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        // Forget finished groups so their ids are never signalled after reuse.
+        trees.retain(Tree::is_alive);
+        if tree.is_alive() {
+            trees.push(tree);
+        }
+    }
+}
+
+pub async fn execute(name: &str, args: &Value, root: &Path, background: &Background) -> Outcome {
     let root = root.to_path_buf();
     let args = args.clone();
     let name = name.to_string();
     if name == "run_shell" {
-        return run_shell(&args, &root).await;
+        return run_shell(&args, &root, background).await;
     }
     tokio::task::spawn_blocking(move || match name.as_str() {
         "read_file" => read_file(&args, &root),
@@ -491,7 +491,60 @@ fn file_edit(root: &Path, path: &Path, old: &str, new: &str) -> AgentEvent {
     }
 }
 
-async fn run_shell(args: &Value, root: &Path) -> Outcome {
+/// Keeps the first and last part of a stream and counts what falls between,
+/// so a command's memory use stays bounded however much it prints.
+#[derive(Default)]
+struct Capped {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    dropped: usize,
+}
+
+impl Capped {
+    const HALF: usize = MAX_OUTPUT / 4;
+
+    fn push(&mut self, mut bytes: &[u8]) {
+        let room = Self::HALF - self.head.len();
+        let (head, rest) = bytes.split_at(room.min(bytes.len()));
+        self.head.extend_from_slice(head);
+        bytes = rest;
+        self.tail.extend(bytes);
+        let excess = self.tail.len().saturating_sub(Self::HALF);
+        self.tail.drain(..excess);
+        self.dropped += excess;
+    }
+
+    fn text(&self) -> String {
+        let tail: Vec<u8> = self.tail.iter().copied().collect();
+        if self.dropped == 0 {
+            return String::from_utf8_lossy(&[self.head.as_slice(), &tail].concat()).into_owned();
+        }
+        format!(
+            "{}\n… ({} bytes omitted) …\n{}",
+            String::from_utf8_lossy(&self.head),
+            self.dropped,
+            String::from_utf8_lossy(&tail)
+        )
+    }
+}
+
+type Stream = (Arc<Mutex<Capped>>, tokio::task::JoinHandle<()>);
+
+/// Collects a stream until it closes. Not aborted when the command ends: a
+/// background child that still writes to it must not get a broken pipe.
+fn collect(mut from: impl AsyncRead + Unpin + Send + 'static) -> Stream {
+    let capped = Arc::new(Mutex::new(Capped::default()));
+    let to = capped.clone();
+    let task = tokio::spawn(async move {
+        let mut buf = [0u8; 8 * 1024];
+        while let Ok(n @ 1..) = from.read(&mut buf).await {
+            to.lock().unwrap_or_else(|p| p.into_inner()).push(&buf[..n]);
+        }
+    });
+    (capped, task)
+}
+
+async fn run_shell(args: &Value, root: &Path, background: &Background) -> Outcome {
     let command = args["command"].as_str().unwrap_or_default();
     if command.trim().is_empty() {
         return Outcome::err("command is empty");
@@ -512,32 +565,53 @@ async fn run_shell(args: &Value, root: &Path) -> Outcome {
         c
     };
     cmd.current_dir(root)
-        .stdin(std::process::Stdio::null())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    match tokio::time::timeout(Duration::from_secs(secs), cmd.output()).await {
-        Err(_) => Outcome::err(format!("timed out after {secs}s")),
-        Ok(Err(e)) => Outcome::err(format!("cannot run the command: {e}")),
-        Ok(Ok(out)) => {
-            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-            let err = String::from_utf8_lossy(&out.stderr);
-            if !err.trim().is_empty() {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text.push_str(&err);
-            }
-            let code = out.status.code();
-            text.push_str(&match code {
-                Some(c) => format!("\n[exit code {c}]"),
-                None => "\n[terminated by a signal]".into(),
-            });
-            Outcome {
-                is_error: code != Some(0),
-                ..Outcome::ok(text)
-            }
+    let (mut child, tree) = match Tree::spawn(&mut cmd) {
+        Ok(spawned) => spawned,
+        Err(e) => return Outcome::err(format!("cannot run the command: {e}")),
+    };
+    let (out, mut out_task) = collect(child.stdout.take().expect("stdout piped"));
+    let (err, mut err_task) = collect(child.stderr.take().expect("stderr piped"));
+    let status = tokio::time::timeout(Duration::from_secs(secs), child.wait()).await;
+    if status.is_err() {
+        tree.kill();
+    }
+    // Output normally ends with the command; a background child keeps it open.
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        let _ = (&mut out_task).await;
+        let _ = (&mut err_task).await;
+    })
+    .await;
+    let read = |c: &Mutex<Capped>| c.lock().unwrap_or_else(|p| p.into_inner()).text();
+    let mut text = read(&out);
+    let err = read(&err);
+    if !err.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
         }
+        text.push_str(&err);
+    }
+    let code = match status {
+        Err(_) => {
+            text.push_str(&format!("\n[timed out after {secs}s]"));
+            return Outcome::err(text.trim_start());
+        }
+        Ok(Err(e)) => return Outcome::err(format!("cannot run the command: {e}")),
+        Ok(Ok(status)) => status.code(),
+    };
+    background.keep(tree);
+    text.push_str(&match code {
+        Some(c) => format!("\n[exit code {c}]"),
+        None => "\n[terminated by a signal]".into(),
+    });
+    Outcome {
+        is_error: code != Some(0),
+        ..Outcome::ok(text)
     }
 }
 
@@ -557,66 +631,67 @@ mod tests {
     }
 
     #[test]
-    fn policy_gates() {
+    fn gates() {
         let root = Path::new("/work/proj");
-        let w = json!({"path": "a.txt", "content": ""});
-        let sh = json!({"command": "ls"});
-        assert!(matches!(
-            gate("write_file", &w, root, Policy::Ask),
-            Gate::Ask(ApprovalKind::WriteInProject, _)
-        ));
-        assert_eq!(gate("write_file", &w, root, Policy::AutoEdit), Gate::Allow);
-        assert!(matches!(
-            gate("run_shell", &sh, root, Policy::AutoEdit),
-            Gate::Ask(ApprovalKind::Shell, _)
-        ));
-        assert!(matches!(
-            gate("run_shell", &sh, root, Policy::ReadOnly),
-            Gate::Deny(_)
-        ));
-        let outside = json!({"path": "../x", "content": ""});
-        assert!(matches!(
-            gate("write_file", &outside, root, Policy::Yolo),
-            Gate::Deny(_)
-        ));
-        assert_eq!(gate("read_file", &w, root, Policy::ReadOnly), Gate::Allow);
+        let kind = |path: &str| match gate("write_file", &json!({"path": path}), root) {
+            Gate::Ask { kind, .. } => Some(kind),
+            _ => None,
+        };
+        assert_eq!(kind("a.txt"), Some(ApprovalKind::WriteInProject));
+        assert_eq!(kind(".git/config"), Some(ApprovalKind::Other));
+        assert_eq!(kind("../x"), None);
+        let outside = gate("edit_file", &json!({"path": "../x"}), root);
+        assert!(matches!(outside, Gate::Deny(_)));
+        assert_eq!(
+            gate("run_shell", &json!({"command": "ls"}), root),
+            Gate::Ask {
+                kind: ApprovalKind::Shell,
+                summary: "Run: ls".into(),
+                command: Some("ls".into()),
+            }
+        );
+        assert_eq!(gate("read_file", &json!({"path": "a"}), root), Gate::Allow);
     }
 
     #[tokio::test]
     async fn file_tools() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let bg = Background::default();
         let w = execute(
             "write_file",
             &json!({"path": "sub/a.txt", "content": "one\ntwo\n"}),
             root,
+            &bg,
         )
         .await;
         assert!(!w.is_error, "{}", w.output);
         assert!(
             matches!(w.edit, Some(AgentEvent::FileEdit { ref path, diff: Some(ref d) }) if path == "sub/a.txt" && d.contains("+two"))
         );
-        let r = execute("read_file", &json!({"path": "sub/a.txt"}), root).await;
+        let r = execute("read_file", &json!({"path": "sub/a.txt"}), root, &bg).await;
         assert_eq!(r.output, "1\tone\n2\ttwo");
         let e = execute(
             "edit_file",
             &json!({"path": "sub/a.txt", "old_text": "two", "new_text": "three"}),
             root,
+            &bg,
         )
         .await;
         assert!(!e.is_error, "{}", e.output);
-        let s = execute("search", &json!({"pattern": "thr+ee"}), root).await;
+        let s = execute("search", &json!({"pattern": "thr+ee"}), root, &bg).await;
         assert_eq!(s.output, "sub/a.txt:2: three");
-        let l = execute("list_dir", &json!({}), root).await;
+        let l = execute("list_dir", &json!({}), root, &bg).await;
         assert_eq!(l.output, "sub/");
         let missing = execute(
             "edit_file",
             &json!({"path": "sub/a.txt", "old_text": "zzz", "new_text": ""}),
             root,
+            &bg,
         )
         .await;
         assert!(missing.is_error);
-        let sh = execute("run_shell", &json!({"command": "echo hi"}), root).await;
+        let sh = execute("run_shell", &json!({"command": "echo hi"}), root, &bg).await;
         assert!(!sh.is_error && sh.output.starts_with("hi"), "{}", sh.output);
     }
 
@@ -628,6 +703,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let root = project.path();
+        let bg = Background::default();
         std::fs::write(outside.path().join("secret.txt"), "outside").unwrap();
         symlink(outside.path(), root.join("escape")).unwrap();
 
@@ -645,7 +721,7 @@ mod tests {
             ),
         ];
         for (name, args) in calls {
-            let result = execute(name, &args, root).await;
+            let result = execute(name, &args, root, &bg).await;
             assert!(result.is_error, "{name} followed an escaping symlink");
         }
         assert_eq!(
@@ -659,6 +735,7 @@ mod tests {
             "write_file",
             &json!({"path": "dangling", "content": "bad"}),
             root,
+            &bg,
         )
         .await;
         assert!(dangling.is_error);
@@ -666,8 +743,61 @@ mod tests {
 
         std::fs::write(root.join("inside.txt"), "inside").unwrap();
         symlink(root.join("inside.txt"), root.join("inside-link")).unwrap();
-        let internal = execute("read_file", &json!({"path": "inside-link"}), root).await;
+        let internal = execute("read_file", &json!({"path": "inside-link"}), root, &bg).await;
         assert!(!internal.is_error, "{}", internal.output);
         assert_eq!(internal.output, "1\tinside");
+    }
+
+    #[test]
+    fn capped_output_keeps_both_ends() {
+        let mut c = Capped::default();
+        c.push(b"start");
+        for _ in 0..100 {
+            c.push(&[b'x'; 5000]);
+        }
+        c.push(b"end");
+        assert!(c.head.len() + c.tail.len() <= MAX_OUTPUT / 2);
+        let text = c.text();
+        assert!(text.starts_with("start") && text.ends_with("end"));
+        assert!(text.contains("bytes omitted"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_children_neither_time_out_nor_outlive_the_session() {
+        let root = std::env::temp_dir();
+        let bg = Background::default();
+        let args = json!({"command": "sleep 60 & echo started", "timeout_secs": 5});
+        let r = execute("run_shell", &args, &root, &bg).await;
+        assert!(
+            !r.is_error && r.output.starts_with("started"),
+            "{}",
+            r.output
+        );
+        let tree = bg.0.lock().unwrap().pop().expect("still running");
+        assert!(tree.is_alive());
+        tree.kill();
+        for _ in 0..100 {
+            if !tree.is_alive() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the background child survived");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_returns_partial_output() {
+        let args = json!({"command": "echo partial; sleep 60", "timeout_secs": 1});
+        let r = execute(
+            "run_shell",
+            &args,
+            &std::env::temp_dir(),
+            &Background::default(),
+        )
+        .await;
+        assert!(r.is_error);
+        assert!(r.output.starts_with("partial") && r.output.contains("timed out after 1s"));
     }
 }

@@ -202,3 +202,13 @@ input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); }
 .endpoint-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
 .endpoint-form label.check { flex-direction: row; align-items: center; gap: 8px; }
 .providers li { cursor: pointer; }
+
+/* ---- M3: approvals inbox, project permissions ---- */
+.inbox { display: flex; justify-content: space-between; align-items: center; margin: 4px 8px 8px; padding: 7px 10px; background: none; color: inherit; text-align: left; border-radius: 6px; }
+.inbox:hover, .inbox.active { background: var(--border); }
+.inbox .count { background: var(--warn); color: #1b1707; border-radius: 9px; padding: 1px 7px; font-size: 12px; font-weight: 600; }
+.inbox-item { display: flex; flex-direction: column; gap: 8px; }
+.approval.blocked { border-color: var(--border); background: var(--panel); opacity: 0.75; }
+.permissions { max-width: none; flex: none; max-height: 60vh; overflow-y: auto; }
+.override-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+.review button { white-space: nowrap; }

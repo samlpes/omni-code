@@ -10,7 +10,11 @@ use omni_orchestrator::SessionManager;
 use omni_store::Store;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::Manager;
+
+/// How long quitting may wait for agents to end.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Shared engine state handed to every command.
 pub struct AppState {
@@ -58,6 +62,8 @@ pub fn run() {
             commands::list_projects,
             commands::add_project,
             commands::remove_project,
+            commands::get_project_policy,
+            commands::save_project_policy,
             commands::list_tasks,
             commands::create_task,
             sessions::detect_providers,
@@ -66,9 +72,11 @@ pub fn run() {
             sessions::send_message,
             sessions::interrupt_session,
             sessions::stop_session,
+            sessions::end_task_sessions,
             sessions::attach_session,
             sessions::detach_session,
             sessions::approve_request,
+            sessions::watch_approvals,
             providers::list_endpoints,
             providers::save_endpoint,
             providers::remove_endpoint,
@@ -78,6 +86,9 @@ pub fn run() {
             terminal::close_terminal,
             workspace::review_worktree,
             workspace::merge_worktree,
+            workspace::commit_worktree,
+            workspace::discard_worktree,
+            workspace::clean_up_worktree,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Omni-Code");
@@ -85,7 +96,11 @@ pub fn run() {
     app.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
             let state = handle.state::<AppState>();
-            state.manager.stop_all();
+            // Agents end in the background; exiting earlier would orphan them.
+            tauri::async_runtime::block_on(async {
+                let live = state.manager.live_sessions();
+                state.manager.stop_and_wait(&live, EXIT_TIMEOUT).await;
+            });
             state.terminals.close_all();
         }
     });

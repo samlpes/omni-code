@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 omni-core.workspace = true
+omni-policy.workspace = true
 omni-store.workspace = true
 omni-adapters.workspace = true
 omni-workspace.workspace = true

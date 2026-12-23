@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api } from "./api";
+import { api, APPROVAL_LABEL } from "./api";
 import { applyBatch, ChatItem, ChatState, emptyChat, pendingApprovals, toolSummary } from "./chatState";
 import { Diff } from "./Diff";
 
@@ -116,23 +116,13 @@ export function Chat(props: {
   );
 }
 
-const APPROVAL_LABEL: Record<string, string> = {
-  read: "Read",
-  write_in_project: "Write",
-  write_outside: "Write outside the project",
-  shell: "Run command",
-  network: "Network",
-  git_push: "Git push",
-  other: "Action",
-};
-
 function Item({ item, onApprove }: { item: ChatItem; onApprove: (requestId: string, approved: boolean) => void }) {
   switch (item.kind) {
     case "approval":
       return (
         <div className={`approval ${item.state}`}>
           <div className="approval-head">
-            <span className="approval-kind">{APPROVAL_LABEL[item.approvalKind] ?? item.approvalKind}</span>
+            <span className="approval-kind">{APPROVAL_LABEL[item.approvalKind]}</span>
             <span className="approval-summary">{item.summary}</span>
           </div>
           {item.state === "pending" ? (
@@ -143,7 +133,7 @@ function Item({ item, onApprove }: { item: ChatItem; onApprove: (requestId: stri
               </button>
             </div>
           ) : (
-            <span className="approval-state">{item.state}</span>
+            <span className="approval-state">{item.state === "blocked" ? "Blocked by your permissions" : item.state}</span>
           )}
         </div>
       );

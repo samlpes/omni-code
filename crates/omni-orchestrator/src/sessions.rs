@@ -8,16 +8,19 @@
 
 use omni_adapters::{AgentAdapter, AgentInput, AgentSession, Detection, SessionSpec};
 use omni_core::{
-    AgentEvent, Isolation, ProviderId, Session, SessionId, SessionOptions, SessionStatus, TaskId,
-    TaskStatus,
+    AgentEvent, ApprovalKind, Isolation, Project, ProjectId, ProviderId, Session, SessionId,
+    SessionOptions, SessionStatus, Task, TaskId, TaskStatus,
 };
+use omni_policy::{Decision, Preset};
 use omni_store::{Store, StoreError};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::{broadcast, mpsc};
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc, watch};
 
 const STREAM_CAPACITY: usize = 4096;
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One event as delivered to subscribers. `seq` is `None` for ephemeral deltas.
 #[derive(Debug, Clone, Serialize)]
@@ -64,6 +67,8 @@ struct Shared {
     adapters: Mutex<HashMap<ProviderId, Arc<dyn AgentAdapter>>>,
     workspace: omni_workspace::Workspace,
     state: Mutex<State>,
+    /// Every open request, oldest first.
+    approvals: watch::Sender<Vec<PendingApproval>>,
 }
 
 #[derive(Default)]
@@ -76,14 +81,43 @@ struct State {
     next_generation: u64,
 }
 
+/// A request the policy left to the user, with what the inbox shows about it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PendingApproval {
+    pub session_id: SessionId,
+    pub request_id: String,
+    pub kind: ApprovalKind,
+    pub summary: String,
+    pub provider: ProviderId,
+    pub task_id: TaskId,
+    pub task_title: String,
+    pub project_id: ProjectId,
+    pub project_name: String,
+}
+
 struct Live {
     generation: u64,
+    task_id: TaskId,
+    /// A turn is in progress.
+    busy: bool,
     input: mpsc::UnboundedSender<AgentInput>,
 }
 
 struct SessionStream {
     sender: broadcast::Sender<Envelope>,
     recording: Mutex<()>,
+    /// Held while a message is sent, so that two quick messages to a stopped
+    /// session cannot each start an agent.
+    sending: tokio::sync::Mutex<()>,
+}
+
+impl State {
+    /// Whether another session of `task` than `id` is in the middle of a turn.
+    fn others_busy(&self, task: TaskId, id: SessionId) -> bool {
+        self.live
+            .iter()
+            .any(|(other, l)| *other != id && l.task_id == task && l.busy)
+    }
 }
 
 impl SessionManager {
@@ -95,6 +129,7 @@ impl SessionManager {
                 adapters: Mutex::new(adapters),
                 workspace: Default::default(),
                 state: Mutex::default(),
+                approvals: watch::Sender::default(),
             }),
         }
     }
@@ -143,6 +178,7 @@ impl SessionManager {
             .unwrap_or(ProviderId::ClaudeCode);
         self.adapter(&provider)?; // fail before creating a session row
         let project = store.get_project(task.project_id)?;
+        check_open(&task, &project)?;
         let prompt = if task.prompt.trim().is_empty() {
             task.title.clone()
         } else {
@@ -172,15 +208,18 @@ impl SessionManager {
     /// was stopped, crashed, or the app restarted), a new agent process is
     /// started that resumes the provider-side conversation.
     pub async fn send(&self, id: SessionId, text: String) -> Result<()> {
+        let stream = self.shared.stream(id);
+        let _sending = stream.sending.lock().await;
         let session = self.shared.store.get_session(id)?;
+        let task = self.shared.store.get_task(session.task_id)?;
+        check_open(&task, &self.shared.store.get_project(task.project_id)?)?;
         if self.is_live(id) {
             self.shared
                 .record(id, AgentEvent::User { text: text.clone() });
-            let delivered = self
-                .state()
-                .live
-                .get(&id)
-                .is_some_and(|l| l.input.send(AgentInput::Message(text.clone())).is_ok());
+            let delivered = self.state().live.get_mut(&id).is_some_and(|l| {
+                l.busy = l.input.send(AgentInput::Message(text.clone())).is_ok();
+                l.busy
+            });
             if delivered {
                 self.shared
                     .set_task_status(session.task_id, TaskStatus::Running);
@@ -226,6 +265,11 @@ impl SessionManager {
         )
     }
 
+    /// Every request waiting for the user, across all sessions.
+    pub fn watch_approvals(&self) -> watch::Receiver<Vec<PendingApproval>> {
+        self.shared.approvals.subscribe()
+    }
+
     /// Stops the current turn; the agent stays alive.
     pub fn interrupt(&self, id: SessionId) -> Result<()> {
         self.input(id, AgentInput::Interrupt)
@@ -247,6 +291,49 @@ impl SessionManager {
                 let _ = l.input.send(AgentInput::Shutdown);
             }
         }
+    }
+
+    /// Stops the given sessions and waits until their processes have ended.
+    /// `false` if some are still running after `timeout`.
+    pub async fn stop_and_wait(&self, ids: &[SessionId], timeout: Duration) -> bool {
+        for &id in ids {
+            if self.is_live(id) {
+                let _ = self.stop(id);
+            }
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        while ids.iter().any(|&id| self.is_live(id)) {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
+    }
+
+    /// Stops a project's agents, then removes it with its tasks and sessions.
+    pub async fn remove_project(&self, id: ProjectId) -> Result<()> {
+        let store = &self.shared.store;
+        let mut sessions = Vec::new();
+        for task in store.list_tasks(id)? {
+            sessions.extend(store.list_sessions(task.id)?.into_iter().map(|s| s.id));
+        }
+        if !self.stop_and_wait(&sessions, STOP_TIMEOUT).await {
+            return Err(OrchestratorError::Unsupported(
+                "Some agents of this project are still stopping. Try again in a moment.".into(),
+            ));
+        }
+        store.remove_project(id)?;
+        let mut st = self.state();
+        for id in sessions {
+            st.streams.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// Ids of every running session.
+    pub fn live_sessions(&self) -> Vec<SessionId> {
+        self.state().live.keys().copied().collect()
     }
 
     pub fn is_live(&self, id: SessionId) -> bool {
@@ -330,18 +417,35 @@ impl SessionManager {
             let generation = st.next_generation;
             st.stopping.remove(&session.id);
             // Replacing an older entry drops its sender, which ends that process.
-            st.live.insert(session.id, Live { generation, input });
+            st.live.insert(
+                session.id,
+                Live {
+                    generation,
+                    task_id: session.task_id,
+                    busy: true,
+                    input,
+                },
+            );
             generation
         };
-        tokio::spawn(pump(
-            shared.clone(),
-            session.id,
-            session.task_id,
-            generation,
-            events,
-        ));
+        tokio::spawn(pump(shared.clone(), session.clone(), generation, events));
         Ok(())
     }
+}
+
+/// A worktree task ends when its worktree is removed: the stored base commit
+/// is write-once and would not match a newly created one.
+fn check_open(task: &Task, project: &Project) -> Result<()> {
+    let removed = || {
+        let worktrees = project.root.join(".omni").join("worktrees");
+        task.base_commit.is_some() && !worktrees.join(task.id.to_string()).exists()
+    };
+    if task.status == TaskStatus::Cancelled || removed() {
+        return Err(OrchestratorError::Unsupported(
+            "This task is closed. Create a new task to continue".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl Shared {
@@ -361,6 +465,7 @@ impl Shared {
                 Arc::new(SessionStream {
                     sender: broadcast::channel(STREAM_CAPACITY).0,
                     recording: Mutex::new(()),
+                    sending: Default::default(),
                 })
             })
             .clone()
@@ -388,6 +493,84 @@ impl Shared {
         });
     }
 
+    /// Lets the policy answer an approval request, or puts it in the inbox.
+    /// Returns the event to log and the policy's answer, if it gave one.
+    fn review(&self, session: &Session, ev: AgentEvent) -> (AgentEvent, Option<AgentInput>) {
+        let AgentEvent::ApprovalRequest {
+            request_id,
+            mut kind,
+            summary,
+            command,
+            ..
+        } = ev
+        else {
+            return (ev, None);
+        };
+        if kind == ApprovalKind::Shell {
+            kind = omni_policy::command_kind(command.as_deref().unwrap_or(&summary));
+        }
+        let context = self
+            .store
+            .get_task(session.task_id)
+            .and_then(|t| Ok((self.store.get_project(t.project_id)?, t)));
+        let decision = match &context {
+            Ok((project, _)) => match self.store.project_policy(project.id) {
+                Ok(policy) => policy.decide(
+                    Preset::of_session(session.options.permission_mode.as_deref()),
+                    kind,
+                    command.as_deref(),
+                ),
+                Err(e) => {
+                    tracing::error!("cannot read the project policy, asking: {e}");
+                    Decision::Ask
+                }
+            },
+            Err(_) => Decision::Ask,
+        };
+        let decided = match decision {
+            Decision::Allow => Some(true),
+            Decision::Deny => Some(false),
+            Decision::Ask => None,
+        };
+        if decided.is_none()
+            && let Ok((project, task)) = context
+        {
+            let pending = PendingApproval {
+                session_id: session.id,
+                request_id: request_id.clone(),
+                kind,
+                summary: summary.clone(),
+                provider: session.provider.clone(),
+                task_id: task.id,
+                task_title: task.title,
+                project_id: project.id,
+                project_name: project.name,
+            };
+            self.approvals.send_modify(|a| a.push(pending));
+        }
+        let answer = decided.map(|approved| AgentInput::Approve {
+            request_id: request_id.clone(),
+            approved,
+        });
+        let event = AgentEvent::ApprovalRequest {
+            request_id,
+            kind,
+            summary,
+            command,
+            decided,
+        };
+        (event, answer)
+    }
+
+    /// Takes answered requests out of the inbox: one, or all of a session's.
+    fn close_approvals(&self, session: SessionId, request: Option<&str>) {
+        self.approvals.send_if_modified(|a| {
+            let before = a.len();
+            a.retain(|p| p.session_id != session || request.is_some_and(|r| r != p.request_id));
+            a.len() != before
+        });
+    }
+
     fn set_task_status(&self, id: TaskId, status: TaskStatus) {
         if let Err(e) = self.store.set_task_status(id, status) {
             tracing::error!(%id, "failed to update task status: {e}");
@@ -403,22 +586,42 @@ impl Shared {
 
 async fn pump(
     shared: Arc<Shared>,
-    session_id: SessionId,
-    task_id: TaskId,
+    session: Session,
     generation: u64,
     mut events: mpsc::Receiver<AgentEvent>,
 ) {
+    let (session_id, task_id) = (session.id, session.task_id);
     let mut exit_code = None;
     while let Some(ev) = events.recv().await {
+        let (ev, answer) = shared.review(&session, ev);
         match &ev {
+            AgentEvent::ApprovalResolved { request_id, .. } => {
+                shared.close_approvals(session_id, Some(request_id));
+            }
             AgentEvent::Done { .. } => {
-                shared.set_task_status(task_id, TaskStatus::AwaitingReview);
+                let mut st = shared.state();
+                if let Some(l) = st.live.get_mut(&session_id)
+                    && l.generation == generation
+                {
+                    l.busy = false;
+                }
+                if !st.others_busy(task_id, session_id) {
+                    shared.set_task_status(task_id, TaskStatus::AwaitingReview);
+                }
             }
             AgentEvent::Exited { code } => exit_code = Some(*code),
             _ => {}
         }
         let exited = matches!(ev, AgentEvent::Exited { .. });
         shared.record(session_id, ev);
+        if let Some(answer) = answer {
+            let st = shared.state();
+            if let Some(l) = st.live.get(&session_id)
+                && l.generation == generation
+            {
+                let _ = l.input.send(answer);
+            }
+        }
         if exited {
             break;
         }
@@ -427,7 +630,7 @@ async fn pump(
     // Only the current run may update shared state; a newer run of this
     // session may already have replaced us. The final status is stored before
     // the session leaves `live`, so `is_live() == false` implies it is visible.
-    let clean = {
+    let (clean, others_busy) = {
         let mut st = shared.state();
         if st.live.get(&session_id).map(|l| l.generation) != Some(generation) {
             return;
@@ -442,8 +645,12 @@ async fn pump(
             },
         );
         st.live.remove(&session_id);
-        clean
+        shared.close_approvals(session_id, None);
+        (clean, st.others_busy(task_id, session_id))
     };
+    if others_busy {
+        return; // the task is still being worked on
+    }
     // If a turn was still in progress it never completed.
     let running = shared
         .store

@@ -14,14 +14,14 @@ mod parser;
 
 pub use parser::CodexParser;
 
-use crate::process::{self, EVENT_BUFFER, Spawned, StderrTail, exit_error};
+use crate::process::{self, EVENT_BUFFER, Proc, exit_error};
 use crate::{AdapterError, AgentAdapter, AgentInput, AgentSession, Detection, SessionSpec};
 use async_trait::async_trait;
 use omni_core::{AgentEvent, ProviderId};
+use omni_policy::Preset;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdout};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 /// Environment variable overriding the `codex` executable.
@@ -65,13 +65,10 @@ pub fn args(spec: &SessionSpec, thread: Option<&str>) -> Vec<String> {
     if let Some(m) = spec.model.as_deref().filter(|m| !m.is_empty()) {
         a.extend(["--model".into(), m.into()]);
     }
-    if let Some(s) = spec
-        .options
-        .permission_mode
-        .as_deref()
-        .filter(|s| !s.is_empty())
+    if let Some(m) = spec.options.permission_mode.as_deref()
+        && !m.is_empty()
     {
-        a.extend(["--sandbox".into(), s.into()]);
+        a.extend(["--sandbox".into(), sandbox(m).into()]);
     }
     if let Some(t) = thread {
         a.extend(["resume".into(), t.into()]);
@@ -80,10 +77,19 @@ pub fn args(spec: &SessionSpec, thread: Option<&str>) -> Vec<String> {
     a
 }
 
+/// Codex cannot ask in exec mode, so its sandbox stands in for the policy.
+/// "Ask first" gets the strict end: what cannot be asked is not possible.
+fn sandbox(mode: &str) -> &str {
+    match Preset::parse(mode) {
+        Some(Preset::Ask | Preset::ReadOnly) => "read-only",
+        Some(Preset::AutoEdit) => "workspace-write",
+        Some(Preset::FullAuto) => "danger-full-access",
+        None => mode,
+    }
+}
+
 struct Turn {
-    child: Child,
-    lines: Lines<BufReader<ChildStdout>>,
-    tail: StderrTail,
+    proc: Proc,
     killed: bool,
 }
 
@@ -137,18 +143,11 @@ async fn drive(
             parser.begin_turn();
             let a = args(&spec, parser.thread_id());
             match process::spawn(&binary, &a, &spec.cwd) {
-                Ok(Spawned {
-                    child,
-                    mut stdin,
-                    stdout,
-                    tail,
-                }) => {
+                Ok((proc, mut stdin)) => {
                     let _ = stdin.write_all(text.as_bytes()).await;
                     drop(stdin); // EOF ends the prompt
                     turn = Some(Turn {
-                        child,
-                        lines: BufReader::new(stdout).lines(),
-                        tail,
+                        proc,
                         killed: false,
                     });
                 }
@@ -171,7 +170,7 @@ async fn drive(
                     queue.clear();
                     if let Some(t) = turn.as_mut() {
                         t.killed = true;
-                        let _ = t.child.start_kill();
+                        t.proc.kill();
                     }
                 }
                 Some(AgentInput::Approve { .. }) => {
@@ -180,19 +179,18 @@ async fn drive(
                     }).await;
                 }
             },
-            line = async { turn.as_mut().expect("guarded").lines.next_line().await }, if turn.is_some() => {
+            line = async { turn.as_mut().expect("guarded").proc.next_line().await }, if turn.is_some() => {
                 match line {
-                    Ok(Some(l)) => {
+                    Some(l) => {
                         for ev in parser.feed(&l) {
                             if !send(ev).await {
                                 return; // session dropped; kill_on_drop ends the turn
                             }
                         }
                     }
-                    _ => {
-                        let mut t = turn.take().expect("guarded");
-                        let status = t.child.wait().await;
-                        let tail = t.tail.finish().await;
+                    None => {
+                        let t = turn.take().expect("guarded");
+                        let (status, tail) = t.proc.finish().await;
                         if let Some(message) = exit_error(&status, t.killed, &tail) {
                             let _ = send(AgentEvent::Error { message }).await;
                         }
@@ -206,8 +204,8 @@ async fn drive(
     }
 
     if let Some(mut t) = turn.take() {
-        let _ = t.child.start_kill();
-        let _ = t.child.wait().await;
+        t.proc.kill();
+        let _ = t.proc.finish().await;
     }
     // Each turn is its own process; a clean shutdown is a clean exit.
     let _ = events.send(AgentEvent::Exited { code: Some(0) }).await;
@@ -223,7 +221,7 @@ mod tests {
         let spec = SessionSpec {
             model: Some("gpt-5-codex".into()),
             options: SessionOptions {
-                permission_mode: Some("workspace-write".into()),
+                permission_mode: Some("auto_edit".into()),
             },
             ..Default::default()
         };
@@ -235,5 +233,8 @@ mod tests {
             args(&SessionSpec::default(), Some("t1")).join(" "),
             "exec --json --skip-git-repo-check resume t1 -"
         );
+        assert_eq!(sandbox("ask"), "read-only");
+        assert_eq!(sandbox("full_auto"), "danger-full-access");
+        assert_eq!(sandbox("workspace-write"), "workspace-write");
     }
 }

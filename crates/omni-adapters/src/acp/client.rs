@@ -10,8 +10,10 @@
 use crate::AgentInput;
 use crate::process::{Out, Protocol};
 use omni_core::{AgentEvent, ApprovalKind, TokenUsage};
+use omni_policy::{read_kind, write_kind};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 
 #[derive(Debug, Clone, Default)]
 pub struct AcpConfig {
@@ -19,7 +21,7 @@ pub struct AcpConfig {
     pub cwd: String,
     /// Provider session id to resume with `session/load`.
     pub resume: Option<String>,
-    /// ACP mode id (e.g. Gemini's `autoEdit`, Kimi's `yolo`).
+    /// ACP mode id (e.g. `default`, `plan`).
     pub mode: Option<String>,
     pub model: Option<String>,
     /// Appended to authentication errors: how to log the CLI in.
@@ -467,10 +469,15 @@ impl AcpClient {
             .collect();
         self.approvals
             .insert(request_id.clone(), Approval { rpc_id, options });
+        let command = (kind == ApprovalKind::Shell)
+            .then(|| tool.input.as_ref()?["command"].as_str().map(String::from))
+            .flatten();
         out.push(Out::Event(AgentEvent::ApprovalRequest {
             request_id,
             kind,
             summary,
+            command,
+            decided: None,
         }));
     }
 
@@ -662,18 +669,19 @@ fn emit_call(id: &str, tool: &mut Tool) -> Out {
 }
 
 fn approval_kind(kind: &str, locations: &[String], cwd: &str) -> ApprovalKind {
-    let norm = |p: &str| p.replace('\\', "/").to_lowercase();
-    let root = norm(cwd).trim_end_matches('/').to_owned();
-    let root_dir = format!("{root}/");
-    // Compare on a path boundary: `/work/proj-x` is not inside `/work/proj`.
-    let outside = locations.iter().any(|l| {
-        let p = norm(l);
-        p != root && !p.starts_with(&root_dir)
-    });
+    // The strictest category any location calls for; `Other` (which asks)
+    // if the agent did not say where.
+    let cwd = Path::new(cwd);
+    let of = |classify: fn(&str, &Path) -> ApprovalKind, usual: ApprovalKind| {
+        let mut kinds = locations.iter().map(|l| classify(l, cwd));
+        match kinds.next() {
+            None => ApprovalKind::Other,
+            Some(first) => kinds.fold(first, |a, b| if a == usual { b } else { a }),
+        }
+    };
     match kind {
-        "read" | "search" => ApprovalKind::Read,
-        "edit" | "delete" | "move" if outside => ApprovalKind::WriteOutside,
-        "edit" | "delete" | "move" => ApprovalKind::WriteInProject,
+        "read" | "search" => of(read_kind, ApprovalKind::Read),
+        "edit" | "delete" | "move" => of(write_kind, ApprovalKind::WriteInProject),
         "execute" => ApprovalKind::Shell,
         "fetch" => ApprovalKind::Network,
         _ => ApprovalKind::Other,
@@ -936,6 +944,13 @@ mod tests {
         assert_eq!(kind("C:/work/proj/src/a.rs"), ApprovalKind::WriteInProject);
         assert_eq!(kind("C:\\work\\proj"), ApprovalKind::WriteInProject);
         assert_eq!(kind("C:/work/proj-evil/a.rs"), ApprovalKind::WriteOutside);
+        let edit = |locs: &[&str]| {
+            let locs: Vec<String> = locs.iter().map(|l| l.to_string()).collect();
+            approval_kind("edit", &locs, "C:/work/proj")
+        };
+        assert_eq!(edit(&[]), ApprovalKind::Other);
+        assert_eq!(edit(&["a.rs", "../b.rs"]), ApprovalKind::WriteOutside);
+        assert_eq!(edit(&["a.rs", ".git/config"]), ApprovalKind::Other);
     }
 
     #[test]

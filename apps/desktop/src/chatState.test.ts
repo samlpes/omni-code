@@ -20,6 +20,17 @@ describe("applyBatch", () => {
     expect(pendingApprovals(s)).toBe(0);
   });
 
+  it("shows only what the policy blocked, not what it allowed", () => {
+    const req = (seq: number, decided: boolean) =>
+      env(seq, { type: "approval_request", request_id: `r${seq}`, kind: "shell", summary: "ls", decided });
+    const answer = (seq: number, id: string, approved: boolean) =>
+      env(seq, { type: "approval_resolved", request_id: id, approved });
+    const events = [req(0, true), answer(1, "r0", true), req(2, false), answer(3, "r2", false)];
+    const s = applyBatch(emptyChat(), { reset: true, events });
+    expect(s.items).toMatchObject([{ kind: "approval", requestId: "r2", state: "blocked" }]);
+    expect(pendingApprovals(s)).toBe(0);
+  });
+
   it("streams deltas then replaces them with the final text", () => {
     let s = applyBatch(emptyChat(), { reset: true, events: [env(0, { type: "user", text: "hi" })] });
     expect(s.busy).toBe(true);

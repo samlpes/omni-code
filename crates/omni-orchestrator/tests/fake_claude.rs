@@ -96,7 +96,7 @@ async fn start_stream_persist_stop_resume() {
             provider: None,
             model: Some("haiku".into()),
             options: SessionOptions {
-                permission_mode: Some("acceptEdits".into()),
+                permission_mode: Some("auto_edit".into()),
             },
         })
         .await
@@ -172,7 +172,7 @@ async fn start_stream_persist_stop_resume() {
     // (detect_all ran `--version` once; skip it)
     let runs: Vec<_> = args.lines().filter(|l| l.starts_with("-p")).collect();
     assert_eq!(runs.len(), 2, "one process per launch: {args}");
-    assert!(runs[0].contains("--model haiku --permission-mode acceptEdits"));
+    assert!(runs[0].contains("--model haiku --permission-prompt-tool stdio"));
     assert!(!runs[0].contains("--resume"));
     assert!(runs[1].ends_with("--resume 81e4cbd0-ffe5-4a98-a79d-507574bce376"));
 
@@ -244,6 +244,17 @@ async fn worktree_session_runs_in_task_checkout() {
 
     mgr.stop_all();
     wait_until("worktree exit", || !mgr.is_live(session.id)).await;
+
+    // Once the worktree is gone, neither the session nor the task may restart.
+    mgr.workspace().discard(dir.path(), task.id).await.unwrap();
+    let error = mgr.send(session.id, "more".into()).await.unwrap_err();
+    assert!(error.to_string().contains("closed"), "{error}");
+    let again = StartRequest {
+        task_id: task.id,
+        ..Default::default()
+    };
+    assert!(mgr.start(again).await.is_err());
+    assert!(!expected.exists());
 }
 
 #[tokio::test]
@@ -273,4 +284,206 @@ async fn missing_binary_marks_session_errored() {
     assert_eq!(sessions[0].status, SessionStatus::Errored);
     let events = store.list_events(sessions[0].id).unwrap();
     assert!(matches!(events[0].1, AgentEvent::Error { .. }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quick_messages_to_a_stopped_session_start_one_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = fake_claude(dir.path());
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let adapter: Arc<dyn AgentAdapter> = Arc::new(ClaudeAdapter::with_binary(&script));
+    let mgr = SessionManager::new(store.clone(), vec![adapter]);
+    let project = store.add_project("p", dir.path()).unwrap();
+    let task = store
+        .create_task(project.id, "t", "hi", None, Isolation::InPlace)
+        .unwrap();
+    let req = StartRequest {
+        task_id: task.id,
+        ..Default::default()
+    };
+    let session = mgr.start(req).await.unwrap();
+    assert!(
+        mgr.stop_and_wait(&[session.id], Duration::from_secs(10))
+            .await
+    );
+
+    let sends: Vec<_> = (0..4)
+        .map(|i| {
+            let mgr = mgr.clone();
+            tokio::spawn(async move { mgr.send(session.id, format!("m{i}")).await })
+        })
+        .collect();
+    for s in sends {
+        s.await.unwrap().unwrap();
+    }
+    wait_until("all turns", || {
+        let events = store.list_events(session.id).unwrap();
+        events
+            .iter()
+            .filter(|(_, e)| matches!(e, AgentEvent::Done { .. }))
+            .count()
+            >= 4
+    })
+    .await;
+    let args = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
+    // At most the first launch (it may have been stopped before logging) and one more.
+    assert!(args.lines().count() <= 2, "{args}");
+
+    mgr.remove_project(project.id).await.unwrap();
+    assert!(!mgr.is_live(session.id));
+    assert!(store.get_session(session.id).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_stays_running_until_all_its_sessions_are_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = fake_claude(dir.path());
+    let silent = dir.path().join("silent");
+    std::fs::write(&silent, "#!/bin/sh\ncat > /dev/null\n").unwrap();
+    std::fs::set_permissions(&silent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let mgr = SessionManager::new(
+        store.clone(),
+        vec![
+            Arc::new(ClaudeAdapter::with_binary(&script)) as Arc<dyn AgentAdapter>,
+            Arc::new(omni_adapters::acp::AcpAdapter::kimi().with_binary(&silent)),
+        ],
+    );
+    let project = store.add_project("p", dir.path()).unwrap();
+    let task = store
+        .create_task(project.id, "t", "hi", None, Isolation::InPlace)
+        .unwrap();
+    let start = |provider| {
+        mgr.start(StartRequest {
+            task_id: task.id,
+            provider: Some(provider),
+            ..Default::default()
+        })
+    };
+    let busy = start(ProviderId::Kimi).await.unwrap();
+    let quick = start(ProviderId::ClaudeCode).await.unwrap();
+    wait_until("the quick session's turn", || {
+        let events = store.list_events(quick.id).unwrap();
+        events
+            .iter()
+            .any(|(_, e)| matches!(e, AgentEvent::Done { .. }))
+    })
+    .await;
+    let status = || store.get_task(task.id).unwrap().status;
+    assert_eq!(status(), TaskStatus::Running);
+    let wait = Duration::from_secs(10);
+    assert!(mgr.stop_and_wait(&[quick.id], wait).await);
+    assert_eq!(status(), TaskStatus::Running);
+    assert!(mgr.stop_and_wait(&[busy.id], wait).await);
+    wait_until("the task to settle", || {
+        status() == TaskStatus::AwaitingReview
+    })
+    .await;
+}
+
+/// A `claude` that asks to run one command per message and waits for the answer.
+fn asking_claude(dir: &Path) -> std::path::PathBuf {
+    let script = dir.join("asking");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+n=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"user"'*)
+      n=$((n+1))
+      case "$line" in *PUSH*) c='git push' ;; *) c='cargo test' ;; esac
+      echo '{"type":"control_request","request_id":"r'$n'","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"'$c'"}}}' ;;
+    *control_response*)
+      case "$line" in *'"allow"'*) a=allowed ;; *) a=denied ;; esac
+      echo '{"type":"result","result":"'$a'"}' ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_policy_answers_and_the_inbox_gets_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let adapter: Arc<dyn AgentAdapter> =
+        Arc::new(ClaudeAdapter::with_binary(asking_claude(dir.path())));
+    let mgr = SessionManager::new(store.clone(), vec![adapter]);
+    let project = store.add_project("p", dir.path()).unwrap();
+    let task = store
+        .create_task(project.id, "t", "go", None, Isolation::InPlace)
+        .unwrap();
+    let inbox = mgr.watch_approvals();
+    let start = StartRequest {
+        task_id: task.id,
+        ..Default::default()
+    };
+    let session = mgr.start(start).await.unwrap();
+    let answers = || -> Vec<String> {
+        let events = store.list_events(session.id).unwrap();
+        events
+            .into_iter()
+            .filter_map(|(_, e)| match e {
+                AgentEvent::Done { summary } => summary,
+                _ => None,
+            })
+            .collect()
+    };
+
+    // "Ask first": the request waits in the inbox until the user answers.
+    wait_until("the request", || inbox.borrow().len() == 1).await;
+    let pending = inbox.borrow()[0].clone();
+    assert_eq!(pending.summary, "Run: cargo test");
+    assert_eq!((pending.task_id, pending.project_id), (task.id, project.id));
+    mgr.approve(session.id, pending.request_id, true).unwrap();
+    wait_until("turn 1", || answers() == ["allowed"]).await;
+    assert!(inbox.borrow().is_empty());
+
+    // A policy change applies to the running session, without asking.
+    let policy = omni_policy::ProjectPolicy {
+        allowed_commands: vec!["cargo test".into()],
+        overrides: [(
+            omni_core::ApprovalKind::GitPush,
+            omni_policy::Decision::Deny,
+        )]
+        .into(),
+        ..Default::default()
+    };
+    store.save_project_policy(project.id, &policy).unwrap();
+    mgr.send(session.id, "again".into()).await.unwrap();
+    wait_until("turn 2", || answers() == ["allowed", "allowed"]).await;
+    mgr.send(session.id, "PUSH".into()).await.unwrap();
+    wait_until("turn 3", || answers().len() == 3).await;
+    assert_eq!(answers()[2], "denied");
+    assert!(inbox.borrow().is_empty());
+    let decided: Vec<_> = store
+        .list_events(session.id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, e)| match e {
+            AgentEvent::ApprovalRequest { decided, kind, .. } => Some((kind, decided)),
+            _ => None,
+        })
+        .collect();
+    use omni_core::ApprovalKind::{GitPush, Shell};
+    assert_eq!(
+        decided,
+        [(Shell, None), (Shell, Some(true)), (GitPush, Some(false))]
+    );
+
+    // Requests of an ended session leave the inbox.
+    store
+        .save_project_policy(project.id, &Default::default())
+        .unwrap();
+    mgr.send(session.id, "more".into()).await.unwrap();
+    wait_until("the last request", || inbox.borrow().len() == 1).await;
+    assert!(
+        mgr.stop_and_wait(&[session.id], Duration::from_secs(10))
+            .await
+    );
+    assert!(inbox.borrow().is_empty());
 }

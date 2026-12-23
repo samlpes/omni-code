@@ -5,10 +5,10 @@
 //! message per ~16 ms frame so token streaming doesn't flood IPC.
 
 use crate::AppState;
-use crate::commands::CmdResult;
+use crate::commands::{CmdError, CmdResult};
 use omni_adapters::Detection;
 use omni_core::{ProviderId, Session, SessionId, SessionOptions, TaskId};
-use omni_orchestrator::{Envelope, StartRequest};
+use omni_orchestrator::{Envelope, PendingApproval, StartRequest};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -21,11 +21,22 @@ use tokio::sync::broadcast::error::RecvError;
 
 const FRAME: Duration = Duration::from_millis(16);
 const MAX_BATCH: usize = 512;
+const END_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub struct Subscriptions {
     next: AtomicU64,
     tasks: Mutex<HashMap<u64, JoinHandle<()>>>,
+}
+
+impl Subscriptions {
+    fn add(&self, task: JoinHandle<()>) -> u64 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+        tasks.retain(|_, t| !t.inner().is_finished());
+        tasks.insert(id, task);
+        id
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -103,9 +114,23 @@ pub fn stop_session(state: State<'_, AppState>, session_id: SessionId) -> CmdRes
     Ok(state.manager.stop(session_id)?)
 }
 
+/// Ends every running agent of a task and waits until their processes are gone.
+#[tauri::command]
+pub async fn end_task_sessions(state: State<'_, AppState>, task_id: TaskId) -> CmdResult<()> {
+    let sessions = state.store().list_sessions(task_id)?;
+    let ids: Vec<SessionId> = sessions.into_iter().map(|s| s.id).collect();
+    if state.manager.stop_and_wait(&ids, END_TIMEOUT).await {
+        Ok(())
+    } else {
+        Err(CmdError::Invalid(
+            "The agent is still stopping. Try again in a moment".into(),
+        ))
+    }
+}
+
 /// Streams a session's history and live events to `on_event`. Returns a
 /// subscription id for `detach_session`.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn attach_session(
     state: State<'_, AppState>,
     session_id: SessionId,
@@ -120,7 +145,7 @@ pub fn attach_session(
             reset: true,
             events: history,
         })
-        .map_err(|e| crate::commands::CmdError::Invalid(e.to_string()))?;
+        .map_err(|e| CmdError::Invalid(e.to_string()))?;
 
     let manager = state.manager.clone();
     let task = tauri::async_runtime::spawn(async move {
@@ -180,15 +205,27 @@ pub fn attach_session(
         }
     });
 
-    let id = state.subscriptions.next.fetch_add(1, Ordering::Relaxed);
-    let mut tasks = state
-        .subscriptions
-        .tasks
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    tasks.retain(|_, t| !t.inner().is_finished());
-    tasks.insert(id, task);
-    Ok(id)
+    Ok(state.subscriptions.add(task))
+}
+
+/// Streams the approvals inbox: the full list now and after every change.
+/// Returns a subscription id for `detach_session`.
+#[tauri::command]
+pub fn watch_approvals(
+    state: State<'_, AppState>,
+    on_change: Channel<Vec<PendingApproval>>,
+) -> u64 {
+    let mut rx = state.manager.watch_approvals();
+    rx.mark_changed();
+    let task = tauri::async_runtime::spawn(async move {
+        while rx.changed().await.is_ok() {
+            let list = rx.borrow_and_update().clone();
+            if on_change.send(list).is_err() {
+                break; // webview went away
+            }
+        }
+    });
+    state.subscriptions.add(task)
 }
 
 #[tauri::command]

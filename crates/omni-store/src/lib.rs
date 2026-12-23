@@ -11,6 +11,7 @@ use omni_core::{
     AgentEvent, CoreError, Endpoint, Isolation, Project, ProjectId, ProviderId, Session, SessionId,
     SessionOptions, SessionStatus, Task, TaskId, TaskStatus, Timestamp, now,
 };
+use omni_policy::ProjectPolicy;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -134,6 +135,31 @@ impl Store {
         if n == 0 {
             return Err(StoreError::NotFound(format!("project {id}")));
         }
+        Ok(())
+    }
+
+    /// The project's permission policy; the default if none was saved.
+    pub fn project_policy(&self, id: ProjectId) -> Result<ProjectPolicy> {
+        let json: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT policy FROM policies WHERE project_id = ?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(match json {
+            Some(j) => serde_json::from_str(&j)?,
+            None => ProjectPolicy::default(),
+        })
+    }
+
+    pub fn save_project_policy(&self, id: ProjectId, policy: &ProjectPolicy) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO policies (project_id, policy) VALUES (?1, ?2)
+             ON CONFLICT (project_id) DO UPDATE SET policy = excluded.policy",
+            params![id.to_string(), serde_json::to_string(policy)?],
+        )?;
         Ok(())
     }
 
@@ -700,6 +726,27 @@ mod tests {
             s.get_session(sess.id),
             Err(StoreError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn project_policies() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s.add_project("p", Path::new("/p")).unwrap();
+        assert_eq!(s.project_policy(p.id).unwrap(), ProjectPolicy::default());
+        for command in ["ls", "cargo test"] {
+            let policy = ProjectPolicy {
+                allowed_commands: vec![command.into()],
+                ..Default::default()
+            };
+            s.save_project_policy(p.id, &policy).unwrap();
+            assert_eq!(s.project_policy(p.id).unwrap(), policy);
+        }
+        s.remove_project(p.id).unwrap();
+        assert_eq!(s.project_policy(p.id).unwrap(), ProjectPolicy::default());
+        assert!(
+            s.save_project_policy(p.id, &ProjectPolicy::default())
+                .is_err()
+        );
     }
 
     #[test]

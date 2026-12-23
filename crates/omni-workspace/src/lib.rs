@@ -15,10 +15,16 @@ const MAX_GIT_METADATA_BYTES: usize = 64 * 1024;
 pub enum WorkspaceError {
     #[error("cannot run git: {0}")]
     Io(#[from] std::io::Error),
-    #[error("git could not prepare the worktree: {0}")]
+    #[error("git reported a problem: {0}")]
     Git(String),
-    #[error("invalid task worktree: {0}")]
+    #[error("{0}")]
     Invalid(String),
+    #[error(
+        "Git does not know who you are yet. Set your name and email once in a terminal: \
+         git config --global user.name \"Your Name\" and \
+         git config --global user.email \"you@example.com\""
+    )]
+    NoIdentity,
 }
 
 pub type Result<T> = std::result::Result<T, WorkspaceError>;
@@ -47,6 +53,8 @@ pub struct WorkspaceMerge {
     pub target_branch: String,
     pub target_commit: String,
     pub merged: bool,
+    /// Files changed differently on both sides. If not empty, nothing was merged.
+    pub conflicts: Vec<String>,
 }
 
 #[derive(Default)]
@@ -58,7 +66,7 @@ impl Workspace {
     /// Creates or validates the dedicated worktree for one task.
     pub async fn prepare(&self, repo: &Path, task_id: TaskId) -> Result<PreparedWorktree> {
         let _preparing = self.preparing.lock().await;
-        let repo = std::fs::canonicalize(repo)?;
+        let repo = canonicalize(repo)?;
         let base_commit = git(&repo, ["rev-parse", "--verify", "HEAD"])
             .await?
             .trim()
@@ -116,7 +124,7 @@ impl Workspace {
         base_commit: &str,
     ) -> Result<WorkspaceReview> {
         let _preparing = self.preparing.lock().await;
-        let repo = std::fs::canonicalize(repo)?;
+        let repo = canonicalize(repo)?;
         let branch = format!("omni/{task_id}");
         let path = repo
             .join(".omni")
@@ -217,6 +225,71 @@ impl Workspace {
         })
     }
 
+    /// Commits everything in the task's worktree to its branch. Returns the
+    /// new commit, or `None` if there was nothing to commit.
+    pub async fn commit(
+        &self,
+        repo: &Path,
+        task_id: TaskId,
+        message: &str,
+    ) -> Result<Option<String>> {
+        let _preparing = self.preparing.lock().await;
+        let (_, path, _) = locate(repo, task_id).await?;
+        if merge_head(&path).await?.is_file() {
+            // Committing now would record files with conflict markers as resolved.
+            let unmerged = git(&path, ["diff", "--name-only", "--diff-filter=U"]).await?;
+            if !unmerged.trim().is_empty() {
+                return Err(WorkspaceError::Invalid(format!(
+                    "These files still have conflicts: {}",
+                    unmerged.trim().replace('\n', ", ")
+                )));
+            }
+        }
+        if checkout_is_clean(&path).await? && !merge_head(&path).await?.is_file() {
+            return Ok(None);
+        }
+        let identity = git_output(&path, ["var", "GIT_COMMITTER_IDENT"], 1024).await?;
+        if !identity.status.success() {
+            return Err(WorkspaceError::NoIdentity);
+        }
+        git(&path, ["add", "--all"]).await?;
+        git(&path, ["commit", "--quiet", "-m", message]).await?;
+        let commit = git(&path, ["rev-parse", "--verify", "HEAD"]).await?;
+        Ok(Some(commit.trim().to_owned()))
+    }
+
+    /// Throws away the task's worktree and branch, including unsaved work.
+    pub async fn discard(&self, repo: &Path, task_id: TaskId) -> Result<()> {
+        let _preparing = self.preparing.lock().await;
+        let (repo, path, branch) = locate(repo, task_id).await?;
+        remove_worktree(&repo, &path, true).await?;
+        git(&repo, ["branch", "-D", &branch]).await?;
+        Ok(())
+    }
+
+    /// Removes a merged task's worktree and branch. Never forces: refuses if
+    /// that would lose uncommitted files or commits missing from the target.
+    pub async fn clean_up(&self, repo: &Path, task_id: TaskId, target_branch: &str) -> Result<()> {
+        let _preparing = self.preparing.lock().await;
+        let (repo, path, branch) = locate(repo, task_id).await?;
+        let target = format!("refs/heads/{target_branch}");
+        if !is_ancestor(&repo, &branch, &target).await? {
+            return Err(WorkspaceError::Invalid(format!(
+                "{branch} has work that is not merged into {target_branch}"
+            )));
+        }
+        if !checkout_is_clean(&path).await? {
+            return Err(WorkspaceError::Invalid(
+                "The task worktree has uncommitted changes".into(),
+            ));
+        }
+        remove_worktree(&repo, &path, false).await?;
+        // Checked against the target above; `-d` would compare with whatever
+        // branch the main project happens to be on.
+        git(&repo, ["branch", "-D", &branch]).await?;
+        Ok(())
+    }
+
     /// Merges a clean task branch into its original clean target branch.
     pub async fn merge(
         &self,
@@ -226,7 +299,7 @@ impl Workspace {
         target_branch: &str,
     ) -> Result<WorkspaceMerge> {
         let _preparing = self.preparing.lock().await;
-        let repo = std::fs::canonicalize(repo)?;
+        let repo = canonicalize(repo)?;
         let source_branch = format!("omni/{task_id}");
         let path = repo
             .join(".omni")
@@ -300,7 +373,27 @@ impl Workspace {
                     format!("Git could not merge {source_branch} into {target_branch}: {detail}")
                 };
                 if merge_head(&repo).await?.is_file() {
+                    let conflicts = git(&repo, ["diff", "--name-only", "--diff-filter=U", "-z"])
+                        .await
+                        .unwrap_or_default();
                     match git(&repo, ["merge", "--abort"]).await {
+                        Ok(_) if !conflicts.is_empty() => {
+                            let target_commit = git(&repo, ["rev-parse", "--verify", "HEAD"])
+                                .await?
+                                .trim()
+                                .to_owned();
+                            return Ok(WorkspaceMerge {
+                                source_branch,
+                                target_branch: target_branch.into(),
+                                target_commit,
+                                merged: false,
+                                conflicts: conflicts
+                                    .split('\0')
+                                    .filter(|p| !p.is_empty())
+                                    .map(String::from)
+                                    .collect(),
+                            });
+                        }
                         Ok(_) => message.push_str(". The conflicted merge was aborted"),
                         Err(error) => {
                             message.push_str(&format!(". Merge abort also failed: {error}"));
@@ -320,8 +413,52 @@ impl Workspace {
             target_branch: target_branch.into(),
             target_commit,
             merged,
+            conflicts: Vec::new(),
         })
     }
+}
+
+/// The real path in its familiar form. On Windows, `std::fs::canonicalize`
+/// yields `\\?\C:\...`, which Git and many other programs reject.
+pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    let path = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\")
+            && !rest.starts_with("UNC\\")
+        {
+            return Ok(PathBuf::from(rest));
+        }
+    }
+    Ok(path)
+}
+
+/// The canonical repository, the task's validated worktree and its branch.
+async fn locate(repo: &Path, task_id: TaskId) -> Result<(PathBuf, PathBuf, String)> {
+    let repo = canonicalize(repo)?;
+    let branch = format!("omni/{task_id}");
+    let path = repo
+        .join(".omni")
+        .join("worktrees")
+        .join(task_id.to_string());
+    if path.symlink_metadata().is_err() {
+        return Err(WorkspaceError::Invalid(
+            "This task has no separate copy (it was never started, or already removed)".into(),
+        ));
+    }
+    let path = validate(&path, &branch).await?;
+    Ok((repo, path, branch))
+}
+
+async fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
+    let mut args = vec![OsStr::new("worktree"), OsStr::new("remove")];
+    if force {
+        args.push(OsStr::new("--force"));
+    }
+    args.push(path.as_os_str());
+    git(repo, args).await?;
+    Ok(())
 }
 
 /// Keeps `.omni/` out of the main checkout's `git status`; otherwise a
@@ -412,8 +549,8 @@ async fn validate(path: &Path, branch: &str) -> Result<PathBuf> {
         )));
     }
     let top = git(path, ["rev-parse", "--show-toplevel"]).await?;
-    let actual = std::fs::canonicalize(top.trim())?;
-    let expected = std::fs::canonicalize(path)?;
+    let actual = canonicalize(Path::new(top.trim()))?;
+    let expected = canonicalize(path)?;
     if actual != expected {
         return Err(WorkspaceError::Invalid(format!(
             "{} belongs to a different checkout",
@@ -531,6 +668,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         git_test(dir.path(), &["init", "--quiet", "--initial-branch=main"]);
         git_test(dir.path(), &["config", "user.name", "Omni Test"]);
+        // Git for Windows may rewrite line endings by default.
+        git_test(dir.path(), &["config", "core.autocrlf", "false"]);
         git_test(
             dir.path(),
             &["config", "user.email", "omni@example.invalid"],
@@ -831,11 +970,12 @@ mod tests {
         git_test(repo.path(), &["commit", "--quiet", "-m", "main edit"]);
         let target_before = git(repo.path(), ["rev-parse", "HEAD"]).await.unwrap();
 
-        let error = workspace
+        let result = workspace
             .merge(repo.path(), task, &base, &target)
             .await
-            .unwrap_err();
-        assert!(error.to_string().contains("aborted"), "{error}");
+            .unwrap();
+        assert!(!result.merged);
+        assert_eq!(result.conflicts, ["note.txt"]);
         assert_eq!(
             git(repo.path(), ["rev-parse", "HEAD"]).await.unwrap(),
             target_before
@@ -856,13 +996,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn commit_saves_everything_once() {
+        let repo = repository();
+        let workspace = Workspace::default();
+        let task = TaskId::new();
+        let path = workspace.prepare(repo.path(), task).await.unwrap().path;
+        let commit = || workspace.commit(repo.path(), task, "-m is a fine title");
+        assert_eq!(commit().await.unwrap(), None);
+
+        std::fs::write(path.join("note.txt"), "edited\n").unwrap();
+        std::fs::write(path.join("new.txt"), "new\n").unwrap();
+        let saved = commit().await.unwrap().expect("a commit");
+        assert!(checkout_is_clean(&path).await.unwrap());
+        assert!(checkout_is_clean(repo.path()).await.unwrap());
+        let log = git(&path, ["log", "-1", "--format=%H %s"]).await.unwrap();
+        assert_eq!(log.trim(), format!("{saved} -m is a fine title"));
+        assert_eq!(commit().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn commit_refuses_unresolved_conflicts_then_merge_succeeds() {
+        let repo = repository();
+        let workspace = Workspace::default();
+        let task = TaskId::new();
+        let prepared = workspace.prepare(repo.path(), task).await.unwrap();
+        let path = prepared.path;
+        std::fs::write(path.join("note.txt"), "task version\n").unwrap();
+        workspace.commit(repo.path(), task, "task").await.unwrap();
+        std::fs::write(repo.path().join("note.txt"), "main version\n").unwrap();
+        git_test(repo.path(), &["commit", "--quiet", "-am", "main edit"]);
+
+        // What the agent is asked to do: merge the target into its own copy.
+        let merge = git_output(&path, ["merge", "main"], 4096).await.unwrap();
+        assert!(!merge.status.success());
+        let error = workspace.commit(repo.path(), task, "x").await.unwrap_err();
+        assert!(error.to_string().contains("note.txt"), "{error}");
+        std::fs::write(path.join("note.txt"), "both versions\n").unwrap();
+        git_test(&path, &["add", "note.txt"]);
+        workspace
+            .commit(repo.path(), task, "resolved")
+            .await
+            .unwrap();
+
+        let (base, target) = (
+            prepared.base_commit.unwrap(),
+            prepared.target_branch.unwrap(),
+        );
+        let merged = workspace
+            .merge(repo.path(), task, &base, &target)
+            .await
+            .unwrap();
+        assert!(merged.merged && merged.conflicts.is_empty());
+        let text = std::fs::read_to_string(repo.path().join("note.txt")).unwrap();
+        assert_eq!(text.trim_end(), "both versions");
+    }
+
+    #[tokio::test]
+    async fn discard_removes_only_its_own_task() {
+        let repo = repository();
+        let workspace = Workspace::default();
+        let (gone, kept) = (TaskId::new(), TaskId::new());
+        let path = workspace.prepare(repo.path(), gone).await.unwrap().path;
+        let other = workspace.prepare(repo.path(), kept).await.unwrap().path;
+        std::fs::write(path.join("note.txt"), "unsaved\n").unwrap();
+        std::fs::write(path.join("new.txt"), "unsaved\n").unwrap();
+        std::fs::write(other.join("new.txt"), "keep\n").unwrap();
+
+        workspace.discard(repo.path(), gone).await.unwrap();
+        assert!(!path.exists());
+        assert!(other.join("new.txt").exists());
+        let branches = git(repo.path(), ["branch", "--list", "omni/*"])
+            .await
+            .unwrap();
+        assert!(!branches.contains(&gone.to_string()));
+        assert!(branches.contains(&kept.to_string()));
+        assert!(checkout_is_clean(repo.path()).await.unwrap());
+        assert!(workspace.discard(repo.path(), gone).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn clean_up_refuses_to_lose_work() {
+        let repo = repository();
+        let workspace = Workspace::default();
+        let task = TaskId::new();
+        let prepared = workspace.prepare(repo.path(), task).await.unwrap();
+        let path = prepared.path;
+        let clean_up = || workspace.clean_up(repo.path(), task, "main");
+        std::fs::write(path.join("new.txt"), "work\n").unwrap();
+        let error = clean_up().await.unwrap_err();
+        assert!(error.to_string().contains("uncommitted"), "{error}");
+        workspace.commit(repo.path(), task, "work").await.unwrap();
+        let error = clean_up().await.unwrap_err();
+        assert!(error.to_string().contains("not merged"), "{error}");
+        assert!(path.join("new.txt").exists());
+
+        let base = prepared.base_commit.unwrap();
+        workspace
+            .merge(repo.path(), task, &base, "main")
+            .await
+            .unwrap();
+        clean_up().await.unwrap();
+        assert!(!path.exists());
+        assert!(repo.path().join("new.txt").exists());
+    }
+
+    #[tokio::test]
     async fn rejects_a_non_repository_before_creating_directories() {
         let dir = tempfile::tempdir().unwrap();
         let error = Workspace::default()
             .prepare(dir.path(), TaskId::new())
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("git could not prepare"));
+        assert!(error.to_string().contains("git reported a problem"));
         assert!(!dir.path().join(".omni").exists());
     }
 

@@ -7,6 +7,7 @@ import {
   Endpoint,
   EndpointView,
   Isolation,
+  PendingApproval,
   Project,
   ProviderId,
   providerChoices,
@@ -14,12 +15,22 @@ import {
   providerLabel,
   Task,
 } from "./api";
+import { Approvals } from "./Approvals";
+import { Permissions } from "./Permissions";
 import { Settings } from "./Settings";
 import { TaskView } from "./TaskView";
+import { closeTermsOf } from "./terminals";
 import "./App.css";
 
 function errText(e: unknown): string {
   return typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e);
+}
+
+/** A chat to open in a project view. */
+interface Focus {
+  projectId: string;
+  taskId: string;
+  sessionId: string;
 }
 
 export default function App() {
@@ -27,10 +38,12 @@ export default function App() {
   const [providers, setProviders] = useState<Detection[]>([]);
   const [endpoints, setEndpoints] = useState<EndpointView[]>([]);
   const [detecting, setDetecting] = useState(false);
-  const [view, setView] = useState<"project" | "settings">("project");
+  const [view, setView] = useState<"project" | "settings" | "approvals">("project");
   const [projects, setProjects] = useState<Project[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [approvals, setApprovals] = useState<PendingApproval[]>([]);
+  const [focus, setFocus] = useState<Focus | null>(null);
 
   const showError = useCallback((msg: string) => setError(msg), []);
   const guard = useCallback(async (fn: () => Promise<void>) => {
@@ -72,6 +85,25 @@ export default function App() {
     refreshProjects();
   }, [guard, refreshProjects, refreshProviders]);
 
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    let cancelled = false;
+    api
+      .watchApprovals(setApprovals)
+      .then((s) => (cancelled ? s() : (stop = s)))
+      .catch((e) => setError(errText(e)));
+    return () => {
+      cancelled = true;
+      stop?.();
+    };
+  }, []);
+
+  const openApproval = (p: PendingApproval) => {
+    setFocus({ projectId: p.project_id, taskId: p.task_id, sessionId: p.session_id });
+    setSelected(p.project_id);
+    setView("project");
+  };
+
   const addProject = () =>
     guard(async () => {
       const dir = await open({ directory: true, multiple: false, title: "Open project folder" });
@@ -87,6 +119,10 @@ export default function App() {
     <div className="shell">
       <aside className="sidebar">
         <div className="brand">Omni-Code</div>
+        <button className={`inbox ${view === "approvals" ? "active" : ""}`} onClick={() => setView("approvals")}>
+          Approvals
+          {approvals.length > 0 && <span className="count">{approvals.length}</span>}
+        </button>
         <div className="section-title">
           Projects
           <button className="icon" title="Add project folder" onClick={addProject}>
@@ -99,6 +135,7 @@ export default function App() {
               key={p.id}
               className={view === "project" && p.id === selected ? "active" : ""}
               onClick={() => {
+                setFocus(null);
                 setSelected(p.id);
                 setView("project");
               }}
@@ -135,7 +172,9 @@ export default function App() {
             {error}
           </div>
         )}
-        {view === "settings" ? (
+        {view === "approvals" ? (
+          <Approvals pending={approvals} onOpen={openApproval} onError={showError} />
+        ) : view === "settings" ? (
           <Settings
             detections={providers}
             endpoints={endpoints}
@@ -149,9 +188,12 @@ export default function App() {
             project={project}
             endpoints={endpoints}
             onError={showError}
+            focus={focus?.projectId === project.id ? focus : null}
             onRemove={() =>
               guard(async () => {
+                const tasks = await api.listTasks(project.id);
                 await api.removeProject(project.id);
+                closeTermsOf(tasks.map((t) => t.id));
                 await refreshProjects();
               })
             }
@@ -173,10 +215,12 @@ function ProjectView(props: {
   endpoints: Endpoint[];
   onError: (msg: string) => void;
   onRemove: () => void;
+  focus: Focus | null;
 }) {
-  const { project, endpoints, onError, onRemove } = props;
+  const { project, endpoints, onError, onRemove, focus } = props;
   const [tasks, setTasks] = useState<Task[]>([]);
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(focus?.taskId ?? null);
+  const [permissions, setPermissions] = useState(false);
   const [composing, setComposing] = useState(false);
 
   const refreshTasks = useCallback(async () => {
@@ -200,10 +244,18 @@ function ProjectView(props: {
           <h1>{project.name}</h1>
           <div className="muted small">{project.root}</div>
         </div>
-        <button className="ghost" onClick={onRemove} title="Remove from Omni-Code (files are untouched)">
-          Remove
-        </button>
+        <div className="row">
+          <button className="ghost" onClick={() => setPermissions((v) => !v)} title="What agents may do without asking">
+            Permissions
+          </button>
+          <button className="ghost" onClick={onRemove} title="Remove from Omni-Code (files are untouched)">
+            Remove
+          </button>
+        </div>
       </header>
+      {permissions && (
+        <Permissions projectId={project.id} onError={onError} onClose={() => setPermissions(false)} />
+      )}
 
       <div className="project-body">
         <section className="task-column">
@@ -246,6 +298,7 @@ function ProjectView(props: {
               endpoints={endpoints}
               onError={onError}
               onTaskChanged={refreshTasks}
+              focus={focus?.taskId === task.id ? focus.sessionId : null}
             />
           ) : (
             <div className="empty muted">Select or create a task.</div>

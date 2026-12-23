@@ -51,9 +51,9 @@ export function Settings(props: {
             {cli.map((d) => (
               <tr key={providerLabel(d.provider)}>
                 <td>
-                  <span className={`dot ${d.installed ? "live" : "errored"}`} /> {providerLabel(d.provider)}
+                  <span className={`dot ${d.installed && d.signed_in !== false ? "live" : "errored"}`} /> {providerLabel(d.provider)}
                 </td>
-                <td>{d.installed ? `v${d.version ?? "?"}` : <span className="err-text">{d.error ?? "not found"}</span>}</td>
+                <td>{d.installed ? `v${d.version ?? "?"}${d.signed_in === false ? " · not signed in" : ""}` : <span className="err-text">{d.error ?? "not found"}</span>}</td>
                 <td className="mono small">{d.target}</td>
               </tr>
             ))}

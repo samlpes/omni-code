@@ -4,6 +4,7 @@ import {
   defaultMode,
   Endpoint,
   Preset,
+  PRESETS,
   ProviderId,
   providerChoices,
   providerKey,
@@ -155,7 +156,20 @@ export function TaskView(props: {
           onTerminal={openTerminal}
         />
       )}
-      {tab.kind === "session" && <Chat key={tab.id} sessionId={tab.id} onError={onError} onSettled={settled} />}
+      {tab.kind === "session" && (
+        <Chat
+          key={tab.id}
+          sessionId={tab.id}
+          session={sessions.find((s) => s.id === tab.id)}
+          endpoints={endpoints}
+          onError={onError}
+          onSettled={settled}
+          onSwitched={(id) => {
+            refresh(id);
+            onTaskChanged();
+          }}
+        />
+      )}
       {tab.kind === "review" && (
         <Review
           task={task}
@@ -182,8 +196,9 @@ function Launcher(props: {
 }) {
   const { task, endpoints, onError } = props;
   const choices = useMemo(() => providerChoices(endpoints), [endpoints]);
-  const [provider, setProvider] = useState<ProviderId>(task.provider ?? { kind: "claude_code" });
-  const profile = providerProfile(provider, endpoints);
+  const [provider, setProvider] = useState<ProviderId | null>(task.provider);
+  const key = provider ? providerKey(provider) : "";
+  const profile = provider ? providerProfile(provider, endpoints) : { models: [], modes: PRESETS };
   const [model, setModel] = useState("");
   const [preset, setPreset] = useState<Preset>("ask");
   /** null: not picked by hand, so the project's usual choice applies. */
@@ -201,8 +216,7 @@ function Launcher(props: {
 
   const pick = (key: string) => {
     const p = choices.find((c) => providerKey(c) === key);
-    if (!p) return;
-    setProvider(p);
+    setProvider(p ?? null);
     setModel("");
     setPicked(null);
   };
@@ -227,21 +241,24 @@ function Launcher(props: {
         Runs in {task.isolation === "worktree" ? "a git worktree" : "the project folder"} with the task prompt.
       </div>
       <div className="row">
-        <select value={providerKey(provider)} onChange={(e) => pick(e.target.value)} title="Provider">
+        <select value={key} onChange={(e) => pick(e.target.value)} title="Agent">
+          <option value="">{providerLabel(null)}</option>
           {choices.map((c) => (
             <option key={providerKey(c)} value={providerKey(c)}>
               {providerLabel(c)}
             </option>
           ))}
         </select>
-        <input
-          list={`models-${providerKey(provider)}`}
-          placeholder={profile.models[0] ? `Model (default${provider.kind === "open_ai_compat" ? `: ${profile.models[0]}` : ""})` : "Model (default)"}
-          value={model}
-          onChange={(e) => setModel(e.target.value)}
-          title="Model id: pick a suggestion or type any id"
-        />
-        <datalist id={`models-${providerKey(provider)}`}>
+        {provider && (
+          <input
+            list={`models-${key}`}
+            placeholder={`Model (default${provider.kind === "open_ai_compat" && profile.models[0] ? `: ${profile.models[0]}` : ""})`}
+            value={model}
+            onChange={(e) => setModel(e.target.value)}
+            title="Model id: pick a suggestion or type any id"
+          />
+        )}
+        <datalist id={`models-${key}`}>
           {profile.models.map((m) => (
             <option key={m} value={m} />
           ))}
@@ -257,6 +274,9 @@ function Launcher(props: {
           {launching ? "Starting…" : "Start agent"}
         </button>
       </div>
+      {!provider && (
+        <div className="muted small">Uses this project&apos;s agent settings and skips agents that are at their limit.</div>
+      )}
       {hint && <div className="muted small">{hint}</div>}
 
       <h3>Or open a terminal</h3>

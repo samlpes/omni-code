@@ -2,6 +2,7 @@ mod commands;
 mod providers;
 mod sessions;
 mod terminal;
+mod usage;
 mod workspace;
 
 use omni_adapters::{AgentAdapter, acp::AcpAdapter, claude::ClaudeAdapter, codex::CodexAdapter};
@@ -77,6 +78,11 @@ pub fn run() {
             sessions::detach_session,
             sessions::approve_request,
             sessions::watch_approvals,
+            usage::usage_report,
+            usage::get_routing,
+            usage::save_routing,
+            usage::alternatives,
+            usage::continue_with,
             providers::list_endpoints,
             providers::save_endpoint,
             providers::remove_endpoint,

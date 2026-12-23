@@ -10,12 +10,15 @@ publish.workspace = true
 omni-core.workspace = true
 omni-policy.workspace = true
 omni-store.workspace = true
+omni-usage.workspace = true
 omni-adapters.workspace = true
 omni-workspace.workspace = true
 tokio.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+chrono.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true

@@ -8,7 +8,7 @@ mod ids;
 mod model;
 mod provider;
 
-pub use event::{AgentEvent, ApprovalKind, TokenUsage};
+pub use event::{AgentEvent, ApprovalKind, QuotaWindow, TokenUsage};
 pub use ids::{ProjectId, SessionId, TaskId};
 pub use model::{
     Endpoint, Isolation, Project, Session, SessionOptions, SessionStatus, Task, TaskStatus,

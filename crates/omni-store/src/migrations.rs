@@ -76,6 +76,41 @@ const MIGRATIONS: &[&str] = &[
         policy      TEXT NOT NULL
     );
     "#,
+    // 7: usage totals, provider quota and limits, per-project routing
+    // (JSON-encoded omni_usage::Routing). Totals start with the logged turns.
+    r#"
+    CREATE TABLE usage_log (
+        id            INTEGER PRIMARY KEY,
+        provider      TEXT NOT NULL,
+        model         TEXT,
+        at            TEXT NOT NULL,
+        input_tokens  INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL,
+        cost_usd      REAL
+    );
+    CREATE INDEX usage_log_at ON usage_log(at);
+    INSERT INTO usage_log (provider, model, at, input_tokens, output_tokens, cost_usd)
+    SELECT s.provider, s.model, e.at,
+           e.payload ->> 'input_tokens' + e.payload ->> 'cache_read_tokens'
+               + e.payload ->> 'cache_write_tokens',
+           e.payload ->> 'output_tokens', e.payload ->> 'cost_usd'
+    FROM events e JOIN sessions s ON s.id = e.session_id
+    WHERE e.kind = 'usage' ORDER BY e.at;
+
+    CREATE TABLE provider_state (
+        provider      TEXT PRIMARY KEY,
+        windows       TEXT,
+        windows_at    TEXT,
+        limit_message TEXT,
+        limited_at    TEXT,
+        limit_until   TEXT
+    );
+
+    CREATE TABLE routing (
+        project_id  TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        routing     TEXT NOT NULL
+    );
+    "#,
 ];
 
 pub fn run(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -92,4 +127,40 @@ pub fn run(conn: &mut Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 pub fn latest() -> usize {
     MIGRATIONS.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn totals_start_with_the_turns_already_logged() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..6] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 6).unwrap();
+        conn.execute_batch(
+            r#"
+            INSERT INTO projects VALUES ('p', 'p', '/p', 'x');
+            INSERT INTO tasks (id, project_id, title, prompt, isolation, status, created_at, updated_at)
+            VALUES ('t', 'p', 't', '', 'in_place', 'done', 'x', 'x');
+            INSERT INTO sessions (id, task_id, provider, cwd, status, started_at)
+            VALUES ('s', 't', 'kimi', '/p', 'finished', 'x');
+            INSERT INTO events VALUES ('s', 0, 'user', '{"type":"user","text":"hi"}', 'x');
+            INSERT INTO events VALUES ('s', 1, 'usage', '{"type":"usage","input_tokens":3,
+                "output_tokens":4,"cache_read_tokens":20,"cache_write_tokens":100,"cost_usd":null}', 'y');
+            "#,
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let row: (String, String, u64, u64, Option<f64>) = conn
+            .query_row(
+                "SELECT provider, at, input_tokens, output_tokens, cost_usd FROM usage_log",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("kimi".into(), "y".into(), 123, 4, None));
+    }
 }

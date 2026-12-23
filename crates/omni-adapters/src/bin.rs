@@ -72,6 +72,7 @@ pub async fn detect_binary(provider: ProviderId, binary: &Path) -> Detection {
     Detection {
         provider,
         installed,
+        signed_in: None,
         version,
         target,
         error,

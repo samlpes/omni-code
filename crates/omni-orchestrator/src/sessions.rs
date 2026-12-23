@@ -13,6 +13,7 @@ use omni_core::{
 };
 use omni_policy::{Decision, Preset};
 use omni_store::{Store, StoreError};
+use omni_usage::Limit;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -33,7 +34,8 @@ pub struct Envelope {
 #[derive(Debug, Clone, Default)]
 pub struct StartRequest {
     pub task_id: TaskId,
-    /// Overrides the task's provider; `None` uses the task's, then Claude Code.
+    /// Overrides the task's provider; `None` uses the task's, then the
+    /// project's routing settings.
     pub provider: Option<ProviderId>,
     pub model: Option<String>,
     pub options: SessionOptions,
@@ -59,12 +61,14 @@ pub type Result<T> = std::result::Result<T, OrchestratorError>;
 
 #[derive(Clone)]
 pub struct SessionManager {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
 }
 
-struct Shared {
-    store: Arc<Store>,
+pub(crate) struct Shared {
+    pub(crate) store: Arc<Store>,
     adapters: Mutex<HashMap<ProviderId, Arc<dyn AgentAdapter>>>,
+    /// Whether a provider could be used when it was last probed.
+    pub(crate) usable: Mutex<HashMap<ProviderId, bool>>,
     workspace: omni_workspace::Workspace,
     state: Mutex<State>,
     /// Every open request, oldest first.
@@ -127,6 +131,7 @@ impl SessionManager {
             shared: Arc::new(Shared {
                 store,
                 adapters: Mutex::new(adapters),
+                usable: Mutex::default(),
                 workspace: Default::default(),
                 state: Mutex::default(),
                 approvals: watch::Sender::default(),
@@ -145,6 +150,7 @@ impl SessionManager {
     /// Adds or replaces the adapter for its provider (e.g. an API endpoint
     /// configured at runtime). Running sessions keep their old adapter.
     pub fn set_adapter(&self, adapter: Arc<dyn AgentAdapter>) {
+        self.shared.usable().remove(&adapter.provider());
         self.shared.adapters().insert(adapter.provider(), adapter);
     }
 
@@ -161,6 +167,8 @@ impl SessionManager {
         let mut out = Vec::new();
         for p in probes {
             if let Ok(d) = p.await {
+                let usable = d.usable();
+                self.shared.usable().insert(d.provider.clone(), usable);
                 out.push(d);
             }
         }
@@ -172,10 +180,13 @@ impl SessionManager {
     pub async fn start(&self, req: StartRequest) -> Result<Session> {
         let store = &self.shared.store;
         let task = store.get_task(req.task_id)?;
-        let provider = req
-            .provider
-            .or(task.provider.clone())
-            .unwrap_or(ProviderId::ClaudeCode);
+        let provider = match req.provider.or(task.provider.clone()) {
+            Some(p) => p,
+            None => {
+                self.choose(&task, req.options.permission_mode.as_deref())
+                    .await?
+            }
+        };
         self.adapter(&provider)?; // fail before creating a session row
         let project = store.get_project(task.project_id)?;
         check_open(&task, &project)?;
@@ -238,6 +249,52 @@ impl SessionManager {
             .record(id, AgentEvent::User { text: text.clone() });
         let resume = self.shared.store.native_session_id(id)?;
         self.launch(&session, resume, history, text, false).await
+    }
+
+    /// Lets `provider` take over the task of session `id` in a new session,
+    /// which starts with a summary of what happened so far.
+    pub async fn continue_with(
+        &self,
+        id: SessionId,
+        provider: ProviderId,
+        model: Option<String>,
+        options: SessionOptions,
+    ) -> Result<Session> {
+        let stream = self.shared.stream(id);
+        let _sending = stream.sending.lock().await;
+        let store = &self.shared.store;
+        let old = store.get_session(id)?;
+        let task = store.get_task(old.task_id)?;
+        check_open(&task, &store.get_project(task.project_id)?)?;
+        self.adapter(&provider)?;
+        let mut events: Vec<_> = store.list_events(id)?.into_iter().map(|(_, e)| e).collect();
+        let last = events
+            .iter()
+            .rfind(|e| matches!(e, AgentEvent::User { .. } | AgentEvent::SwitchedTo { .. }));
+        if let Some(AgentEvent::SwitchedTo { provider, .. }) = last {
+            return Err(OrchestratorError::Unsupported(format!(
+                "{} has already taken over from here",
+                provider.display_name()
+            )));
+        }
+        // Two agents must not work on the same files.
+        if !self.stop_and_wait(&[id], STOP_TIMEOUT).await {
+            return Err(OrchestratorError::Unsupported(
+                "The agent is still stopping. Try again in a moment".into(),
+            ));
+        }
+        events.retain(|e| !matches!(e, AgentEvent::SwitchedTo { .. }));
+        let first = crate::handoff::message(&task, &old.provider.display_name(), &events);
+        let session = store.create_session(task.id, provider, model, options, &old.cwd)?;
+        self.launch(&session, None, Vec::new(), first, true).await?;
+        self.shared.record(
+            id,
+            AgentEvent::SwitchedTo {
+                session_id: session.id,
+                provider: session.provider.clone(),
+            },
+        );
+        Ok(session)
     }
 
     fn history_without_last_user(&self, id: SessionId) -> Result<Vec<AgentEvent>> {
@@ -352,7 +409,7 @@ impl SessionManager {
         self.shared.state()
     }
 
-    fn adapter(&self, p: &ProviderId) -> Result<Arc<dyn AgentAdapter>> {
+    pub(crate) fn adapter(&self, p: &ProviderId) -> Result<Arc<dyn AgentAdapter>> {
         self.shared
             .adapters()
             .get(p)
@@ -453,8 +510,49 @@ impl Shared {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn adapters(&self) -> MutexGuard<'_, HashMap<ProviderId, Arc<dyn AgentAdapter>>> {
+    pub(crate) fn adapters(&self) -> MutexGuard<'_, HashMap<ProviderId, Arc<dyn AgentAdapter>>> {
         self.adapters.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn usable(&self) -> MutexGuard<'_, HashMap<ProviderId, bool>> {
+        self.usable.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Keeps the numbers of the usage screen and the router up to date.
+    fn track_usage(&self, session: &Session, ev: &AgentEvent, turn: &mut Turn) {
+        let (store, provider) = (&self.store, &session.provider);
+        let result = match ev {
+            AgentEvent::Usage(u) => {
+                store.log_usage(provider, session.model.as_deref(), u, omni_core::now())
+            }
+            AgentEvent::Quota { windows } => store.set_quota(provider, windows, omni_core::now()),
+            AgentEvent::RateLimit { message, resets_at } => {
+                turn.limited = true;
+                let limit = Limit {
+                    message: message.clone(),
+                    since: omni_core::now(),
+                    until: resets_at
+                        .as_deref()
+                        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                        .map(|t| t.to_utc()),
+                };
+                store.set_limit(provider, &limit)
+            }
+            AgentEvent::Error { .. } => {
+                turn.failed = true;
+                Ok(())
+            }
+            // It went on working, so the limit was only a short pause.
+            AgentEvent::ToolCall { .. } if turn.limited => {
+                turn.limited = false;
+                store.clear_limit(provider)
+            }
+            AgentEvent::Done { .. } if !turn.limited && !turn.failed => store.clear_limit(provider),
+            _ => Ok(()),
+        };
+        if let Err(e) = result {
+            tracing::error!("failed to record usage: {e}");
+        }
     }
 
     fn stream(&self, id: SessionId) -> Arc<SessionStream> {
@@ -584,6 +682,13 @@ impl Shared {
     }
 }
 
+/// What the current turn ran into.
+#[derive(Default)]
+struct Turn {
+    limited: bool,
+    failed: bool,
+}
+
 async fn pump(
     shared: Arc<Shared>,
     session: Session,
@@ -592,7 +697,12 @@ async fn pump(
 ) {
     let (session_id, task_id) = (session.id, session.task_id);
     let mut exit_code = None;
+    let mut turn = Turn::default();
     while let Some(ev) = events.recv().await {
+        shared.track_usage(&session, &ev, &mut turn);
+        if matches!(ev, AgentEvent::Quota { .. }) {
+            continue;
+        }
         let (ev, answer) = shared.review(&session, ev);
         match &ev {
             AgentEvent::ApprovalResolved { request_id, .. } => {
@@ -613,6 +723,7 @@ async fn pump(
             _ => {}
         }
         let exited = matches!(ev, AgentEvent::Exited { .. });
+        let turn_over = exited || matches!(ev, AgentEvent::Done { .. });
         shared.record(session_id, ev);
         if let Some(answer) = answer {
             let st = shared.state();
@@ -620,6 +731,12 @@ async fn pump(
                 && l.generation == generation
             {
                 let _ = l.input.send(answer);
+            }
+        }
+        if turn_over && std::mem::take(&mut turn).limited {
+            let stopping = shared.state().stopping.contains(&session_id);
+            if !stopping {
+                tokio::spawn(crate::routing::switch(shared.clone(), session.clone()));
             }
         }
         if exited {

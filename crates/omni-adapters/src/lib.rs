@@ -56,10 +56,18 @@ pub struct AgentSession {
 pub struct Detection {
     pub provider: ProviderId,
     pub installed: bool,
+    /// `None` if the provider offers no quick way to tell.
+    pub signed_in: Option<bool>,
     pub version: Option<String>,
     /// The executable or endpoint that was probed.
     pub target: String,
     pub error: Option<String>,
+}
+
+impl Detection {
+    pub fn usable(&self) -> bool {
+        self.installed && self.signed_in != Some(false)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

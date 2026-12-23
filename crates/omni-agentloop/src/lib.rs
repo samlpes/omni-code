@@ -87,6 +87,7 @@ impl AgentAdapter for ApiAdapter {
         Detection {
             provider: self.provider(),
             installed,
+            signed_in: None,
             version,
             target: self.endpoint.base_url.clone(),
             error,

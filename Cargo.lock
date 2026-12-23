@@ -2756,6 +2756,7 @@ dependencies = [
  "omni-policy",
  "omni-pty",
  "omni-store",
+ "omni-usage",
  "omni-workspace",
  "serde",
  "serde_json",
@@ -2772,12 +2773,15 @@ dependencies = [
 name = "omni-orchestrator"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "omni-adapters",
  "omni-core",
  "omni-policy",
  "omni-store",
+ "omni-usage",
  "omni-workspace",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2819,11 +2823,22 @@ dependencies = [
  "chrono",
  "omni-core",
  "omni-policy",
+ "omni-usage",
  "rusqlite",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "omni-usage"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "omni-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

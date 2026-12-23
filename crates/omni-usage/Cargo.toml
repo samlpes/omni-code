@@ -1,0 +1,15 @@
+[package]
+name = "omni-usage"
+description = "Subscription usage, limits, and which provider to use next"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+omni-core.workspace = true
+chrono.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

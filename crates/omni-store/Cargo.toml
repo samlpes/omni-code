@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 omni-core.workspace = true
 omni-policy.workspace = true
+omni-usage.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

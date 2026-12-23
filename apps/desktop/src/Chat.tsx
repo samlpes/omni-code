@@ -1,22 +1,29 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, APPROVAL_LABEL } from "./api";
+import { api, APPROVAL_LABEL, Endpoint, fmtTokens, HANDOFF_START, Session } from "./api";
 import { applyBatch, ChatItem, ChatState, emptyChat, pendingApprovals, toolSummary } from "./chatState";
 import { Diff } from "./Diff";
+import { LimitCard } from "./LimitCard";
 
 /** Live chat for one session: history + streaming + composer. */
 export function Chat(props: {
   sessionId: string;
+  session: Session | undefined;
+  endpoints: Endpoint[];
   onError: (msg: string) => void;
   /** Called when a turn ends or the process exits, so parents can refresh status. */
   onSettled: () => void;
+  /** Another agent took over in this session. */
+  onSwitched: (sessionId: string) => void;
 }) {
-  const { sessionId, onError, onSettled } = props;
+  const { sessionId, session, endpoints, onError, onSettled, onSwitched } = props;
   const [chat, setChat] = useState<ChatState>(emptyChat);
   const [draft, setDraft] = useState("");
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const settled = useRef(onSettled);
   settled.current = onSettled;
+  const switched = useRef(onSwitched);
+  switched.current = onSwitched;
 
   useEffect(() => {
     setChat(emptyChat());
@@ -27,6 +34,9 @@ export function Chat(props: {
         setChat((s) => applyBatch(s, batch));
         if (!batch.reset && batch.events.some((e) => e.event.type === "done" || e.event.type === "exited")) {
           settled.current();
+        }
+        for (const { event } of batch.reset ? [] : batch.events) {
+          if (event.type === "switched_to") switched.current(event.session_id);
         }
       })
       .then((d) => (cancelled ? d() : (detach = d)))
@@ -78,6 +88,16 @@ export function Chat(props: {
         {chat.streamText && <div className="msg assistant streaming">{chat.streamText}</div>}
         {chat.busy && !chat.streamText && (
           <div className="working">{pendingApprovals(chat) > 0 ? "Waiting for your approval…" : "Working…"}</div>
+        )}
+        {chat.limit && !chat.busy && (
+          <LimitCard
+            sessionId={sessionId}
+            resetsAt={chat.limit.resetsAt}
+            mode={session?.options.permission_mode ?? null}
+            endpoints={endpoints}
+            onError={onError}
+            onContinued={onSwitched}
+          />
         )}
       </div>
 
@@ -147,6 +167,13 @@ function Item({ item, onApprove }: { item: ChatItem; onApprove: (requestId: stri
         </details>
       );
     case "user":
+      if (item.text.startsWith(HANDOFF_START))
+        return (
+          <details className="msg user">
+            <summary>Took over from another agent (summary it was given)</summary>
+            {item.text}
+          </details>
+        );
       return <div className="msg user">{item.text}</div>;
     case "text":
       return <div className="msg assistant">{item.text}</div>;
@@ -188,7 +215,3 @@ function ToolCard({ item }: { item: Extract<ChatItem, { kind: "tool" }> }) {
 }
 
 const clip = (s: string, max = 20000) => (s.length > max ? s.slice(0, max) + `\n… (${s.length - max} more chars)` : s);
-
-function fmtTokens(n: number): string {
-  return n >= 1_000_000 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
-}

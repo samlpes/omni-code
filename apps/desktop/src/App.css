@@ -204,7 +204,7 @@ input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); }
 .providers li { cursor: pointer; }
 
 /* ---- M3: approvals inbox, project permissions ---- */
-.inbox { display: flex; justify-content: space-between; align-items: center; margin: 4px 8px 8px; padding: 7px 10px; background: none; color: inherit; text-align: left; border-radius: 6px; }
+.inbox { display: flex; justify-content: space-between; align-items: center; margin: 0; padding: 7px 10px; background: none; color: inherit; text-align: left; border-radius: 6px; }
 .inbox:hover, .inbox.active { background: var(--border); }
 .inbox .count { background: var(--warn); color: #1b1707; border-radius: 9px; padding: 1px 7px; font-size: 12px; font-weight: 600; }
 .inbox-item { display: flex; flex-direction: column; gap: 8px; }
@@ -212,3 +212,20 @@ input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); }
 .permissions { max-width: none; flex: none; max-height: 60vh; overflow-y: auto; }
 .override-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
 .review button { white-space: nowrap; }
+
+/* ---- M4: usage, limits, agent choice ---- */
+.limit-card { display: flex; flex-direction: column; gap: 8px; padding: 12px; max-width: 900px; border: 1px solid var(--warn); border-radius: 6px; background: #2b2616; }
+.limit-card button { white-space: nowrap; }
+.limit-tag { font-size: 12px; font-weight: 500; color: var(--warn); }
+.quota { display: grid; grid-template-columns: 110px minmax(80px, 320px) 1fr; gap: 12px; align-items: center; margin-bottom: 8px; font-size: 13px; }
+.quota-bar { height: 8px; border-radius: 4px; background: var(--border); overflow: hidden; }
+.quota-bar div { height: 100%; background: var(--accent); }
+.quota-bar .medium { background: var(--warn); }
+.quota-bar .high { background: var(--danger); }
+.usage-grid { margin-top: 12px; }
+.usage-note { margin: 0 24px; }
+.agent-order { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
+.agent-order li > span { display: inline-block; min-width: 220px; }
+.agent-order button { margin-left: 6px; }
+.permissions h4 { margin: 6px 0 0; }
+.add-rule { align-self: flex-start; }

@@ -4,7 +4,7 @@
 //! fields in future CLI versions degrade to "ignored" instead of parse errors.
 //! Reference streams live in `fixtures/streams/claude/`.
 
-use omni_core::{AgentEvent, TokenUsage};
+use omni_core::{AgentEvent, QuotaWindow, TokenUsage};
 use serde_json::Value;
 
 #[derive(Debug, Default)]
@@ -32,7 +32,7 @@ impl ClaudeParser {
             Some("stream_event") => stream_event(&v).into_iter().collect(),
             Some("assistant") => assistant(&v),
             Some("user") => user(&v),
-            Some("rate_limit_event") => rate_limit(&v).into_iter().collect(),
+            Some("rate_limit_event") => rate_limit(&v),
             Some("result") => result(&v),
             Some("control_response") => control_response(&v).into_iter().collect(),
             _ => Vec::new(),
@@ -112,22 +112,43 @@ fn user(v: &Value) -> Vec<AgentEvent> {
         .collect()
 }
 
-fn rate_limit(v: &Value) -> Option<AgentEvent> {
-    let info = v.get("rate_limit_info")?;
-    let status = str_at(info, "status").unwrap_or("");
-    if status.starts_with("allowed") {
-        return None;
+fn rate_limit(v: &Value) -> Vec<AgentEvent> {
+    let Some(info) = v.get("rate_limit_info") else {
+        return Vec::new();
+    };
+    let resets_at = |o: &Value| {
+        o.get("resetsAt")
+            .and_then(Value::as_i64)
+            .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+    };
+    let mut out = Vec::new();
+    let windows: Vec<_> = info
+        .get("unifiedWindows")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, w)| {
+            Some(QuotaWindow {
+                name: name.clone(),
+                used: w.get("utilization")?.as_f64()?,
+                resets_at: resets_at(w),
+            })
+        })
+        .collect();
+    if !windows.is_empty() {
+        out.push(AgentEvent::Quota { windows });
     }
-    let window = str_at(info, "rateLimitType").unwrap_or("usage");
-    let resets_at = info
-        .get("resetsAt")
-        .and_then(Value::as_i64)
-        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
-        .map(|t| t.to_rfc3339());
-    Some(AgentEvent::RateLimit {
-        message: format!("Claude {} limit: {status}", window.replace('_', " ")),
-        resets_at,
-    })
+    let status = str_at(info, "status").unwrap_or("");
+    // Extra usage bought on top of the subscription keeps Claude working.
+    let overage = info.get("isUsingOverage").and_then(Value::as_bool) == Some(true);
+    if !status.starts_with("allowed") && !overage {
+        let window = str_at(info, "rateLimitType").unwrap_or("usage");
+        out.push(AgentEvent::RateLimit {
+            message: format!("Claude {} limit: {status}", window.replace('_', " ")),
+            resets_at: resets_at(info).map(|t| t.to_rfc3339()),
+        });
+    }
+    out
 }
 
 fn result(v: &Value) -> Vec<AgentEvent> {
@@ -249,7 +270,14 @@ mod tests {
 
     #[test]
     fn read_file_turn() {
-        let evs = fixture("read_file.jsonl");
+        let mut evs = fixture("read_file.jsonl");
+        let quota = evs.iter().position(|e| e.kind() == "quota").unwrap();
+        let AgentEvent::Quota { windows } = evs.remove(quota) else {
+            panic!()
+        };
+        let used: Vec<_> = windows.iter().map(|w| (w.name.as_str(), w.used)).collect();
+        assert_eq!(used, [("five_hour", 0.08), ("seven_day", 0.6)]);
+        assert!(windows.iter().all(|w| w.resets_at.is_some()));
         let kept = persisted(&evs);
         let kinds: Vec<_> = kept.iter().map(|e| e.kind()).collect();
         assert_eq!(
@@ -356,6 +384,9 @@ mod tests {
         };
         assert!(message.contains("five hour"));
         assert!(at.starts_with("2026-12-13T"));
+        let mut over = rl.clone();
+        over["rate_limit_info"]["isUsingOverage"] = json!(true);
+        assert!(p.feed(&over.to_string()).is_empty());
         let ok = json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}});
         assert!(p.feed(&ok.to_string()).is_empty());
 

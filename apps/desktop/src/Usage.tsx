@@ -46,7 +46,7 @@ export function Usage({ onError }: { onError: (msg: string) => void }) {
           <div className="muted small">
             {r.windows_at
               ? `Limits as reported at ${fmtTime(r.windows_at)}, including use outside Omni-Code.`
-              : "This provider does not report how much of its limit is left."}
+              : "This agent has not said how much of its limit is left."}
           </div>
           <table className="grid usage-grid">
             <thead>
@@ -93,13 +93,16 @@ function Window({ window: w }: { window: QuotaWindow }) {
   );
 }
 
+/** Some agents do not report tokens. */
+const tokens = (n: number) => (n > 0 ? fmtTokens(n) : "–");
+
 function Row({ label, t }: { label: string; t: UsageTotals }) {
   return (
     <tr>
       <td>{label}</td>
       <td>{t.turns}</td>
-      <td>{fmtTokens(t.input_tokens)}</td>
-      <td>{fmtTokens(t.output_tokens)}</td>
+      <td>{tokens(t.input_tokens)}</td>
+      <td>{tokens(t.output_tokens)}</td>
       <td>{t.cost_usd > 0 ? `$${t.cost_usd.toFixed(2)}` : "–"}</td>
     </tr>
   );

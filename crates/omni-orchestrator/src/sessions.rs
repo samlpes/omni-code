@@ -523,6 +523,7 @@ impl Shared {
         let (store, provider) = (&self.store, &session.provider);
         let result = match ev {
             AgentEvent::Usage(u) => {
+                turn.counted = true;
                 store.log_usage(provider, session.model.as_deref(), u, omni_core::now())
             }
             AgentEvent::Quota { windows } => store.set_quota(provider, windows, omni_core::now()),
@@ -547,7 +548,16 @@ impl Shared {
                 turn.limited = false;
                 store.clear_limit(provider)
             }
-            AgentEvent::Done { .. } if !turn.limited && !turn.failed => store.clear_limit(provider),
+            AgentEvent::Done { .. } if !turn.limited && !turn.failed => {
+                // Some CLIs do not report tokens; the turn still counts.
+                let log = if turn.counted {
+                    Ok(())
+                } else {
+                    let none = Default::default();
+                    store.log_usage(provider, session.model.as_deref(), &none, omni_core::now())
+                };
+                log.and_then(|()| store.clear_limit(provider))
+            }
             _ => Ok(()),
         };
         if let Err(e) = result {
@@ -687,6 +697,8 @@ impl Shared {
 struct Turn {
     limited: bool,
     failed: bool,
+    /// The provider reported its tokens.
+    counted: bool,
 }
 
 async fn pump(

@@ -12,6 +12,7 @@ const PROTECTED: &[&str] = &[
     ".codex",
     ".gemini",
     ".kimi",
+    ".kimi-code",
     ".mcp.json",
 ];
 

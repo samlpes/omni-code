@@ -315,6 +315,7 @@ mod tests {
                 match o {
                     Out::Event(e) => events.push(e),
                     Out::Write(w) => sent.push(serde_json::from_str::<Value>(&w).unwrap()),
+                    Out::Save { .. } => unreachable!("Claude writes files itself"),
                 }
             }
         }

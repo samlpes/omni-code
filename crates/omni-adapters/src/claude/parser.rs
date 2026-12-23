@@ -144,7 +144,7 @@ fn rate_limit(v: &Value) -> Vec<AgentEvent> {
     if !status.starts_with("allowed") && !overage {
         let window = str_at(info, "rateLimitType").unwrap_or("usage");
         out.push(AgentEvent::RateLimit {
-            message: format!("Claude {} limit: {status}", window.replace('_', " ")),
+            message: format!("Claude's {} limit is used up", window.replace('_', " ")),
             resets_at: resets_at(info).map(|t| t.to_rfc3339()),
         });
     }

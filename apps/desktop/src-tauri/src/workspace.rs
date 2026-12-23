@@ -130,5 +130,5 @@ fn close_terminals(state: &AppState, project: &Project, task: &Task) {
     // Terminals run in the session's canonical path.
     state
         .terminals
-        .close_under(&std::fs::canonicalize(&path).unwrap_or(path));
+        .close_under(&omni_workspace::canonicalize(&path).unwrap_or(path));
 }

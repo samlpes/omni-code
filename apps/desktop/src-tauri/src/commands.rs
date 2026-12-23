@@ -60,8 +60,7 @@ pub fn add_project(state: State<'_, AppState>, root: String) -> CmdResult<Projec
             root.display()
         )));
     }
-    let root = std::fs::canonicalize(&root).map_err(|e| CmdError::Invalid(e.to_string()))?;
-    let root = strip_verbatim(root);
+    let root = omni_workspace::canonicalize(&root).map_err(|e| CmdError::Invalid(e.to_string()))?;
     let name = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -119,18 +118,4 @@ pub fn create_task(state: State<'_, AppState>, task: NewTask) -> CmdResult<Task>
         task.provider,
         task.isolation,
     )?)
-}
-
-/// `canonicalize` on Windows yields `\\?\C:\...`; store the familiar form.
-fn strip_verbatim(p: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let s = p.to_string_lossy();
-        if let Some(rest) = s.strip_prefix(r"\\?\")
-            && !rest.starts_with("UNC\\")
-        {
-            return PathBuf::from(rest);
-        }
-    }
-    p
 }

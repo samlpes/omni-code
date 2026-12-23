@@ -66,7 +66,7 @@ impl Workspace {
     /// Creates or validates the dedicated worktree for one task.
     pub async fn prepare(&self, repo: &Path, task_id: TaskId) -> Result<PreparedWorktree> {
         let _preparing = self.preparing.lock().await;
-        let repo = std::fs::canonicalize(repo)?;
+        let repo = canonicalize(repo)?;
         let base_commit = git(&repo, ["rev-parse", "--verify", "HEAD"])
             .await?
             .trim()
@@ -124,7 +124,7 @@ impl Workspace {
         base_commit: &str,
     ) -> Result<WorkspaceReview> {
         let _preparing = self.preparing.lock().await;
-        let repo = std::fs::canonicalize(repo)?;
+        let repo = canonicalize(repo)?;
         let branch = format!("omni/{task_id}");
         let path = repo
             .join(".omni")
@@ -299,7 +299,7 @@ impl Workspace {
         target_branch: &str,
     ) -> Result<WorkspaceMerge> {
         let _preparing = self.preparing.lock().await;
-        let repo = std::fs::canonicalize(repo)?;
+        let repo = canonicalize(repo)?;
         let source_branch = format!("omni/{task_id}");
         let path = repo
             .join(".omni")
@@ -418,9 +418,25 @@ impl Workspace {
     }
 }
 
+/// The real path in its familiar form. On Windows, `std::fs::canonicalize`
+/// yields `\\?\C:\...`, which Git and many other programs reject.
+pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    let path = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\")
+            && !rest.starts_with("UNC\\")
+        {
+            return Ok(PathBuf::from(rest));
+        }
+    }
+    Ok(path)
+}
+
 /// The canonical repository, the task's validated worktree and its branch.
 async fn locate(repo: &Path, task_id: TaskId) -> Result<(PathBuf, PathBuf, String)> {
-    let repo = std::fs::canonicalize(repo)?;
+    let repo = canonicalize(repo)?;
     let branch = format!("omni/{task_id}");
     let path = repo
         .join(".omni")
@@ -533,8 +549,8 @@ async fn validate(path: &Path, branch: &str) -> Result<PathBuf> {
         )));
     }
     let top = git(path, ["rev-parse", "--show-toplevel"]).await?;
-    let actual = std::fs::canonicalize(top.trim())?;
-    let expected = std::fs::canonicalize(path)?;
+    let actual = canonicalize(Path::new(top.trim()))?;
+    let expected = canonicalize(path)?;
     if actual != expected {
         return Err(WorkspaceError::Invalid(format!(
             "{} belongs to a different checkout",
@@ -652,6 +668,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         git_test(dir.path(), &["init", "--quiet", "--initial-branch=main"]);
         git_test(dir.path(), &["config", "user.name", "Omni Test"]);
+        // Git for Windows may rewrite line endings by default.
+        git_test(dir.path(), &["config", "core.autocrlf", "false"]);
         git_test(
             dir.path(),
             &["config", "user.email", "omni@example.invalid"],

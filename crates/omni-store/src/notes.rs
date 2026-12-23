@@ -87,7 +87,7 @@ impl Store {
             text: text.into(),
             author: from.map(|(p, _)| p.clone()),
             task_id: from.map(|(_, t)| t),
-            updated_at: now(),
+            updated_at: parse_ts(&ts(&now()))?, // as precise as stored
         };
         self.conn().execute(
             "INSERT INTO notes (id, project_id, kind, text, author, task_id, updated_at)

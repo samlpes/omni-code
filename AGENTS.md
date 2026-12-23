@@ -6,7 +6,7 @@ Omni-Code is a cross-platform desktop workbench for running Claude Code, Codex, 
 
 Milestones M0 (scaffold) and M1 (Claude Code streaming chat) are implemented. The UI supports projects, tasks, multiple sessions per task, provider detection, live Claude chat, queued follow-ups, interruption, stopping/resuming conversations, tool-call rendering, and token/cost display. Worktree tasks run in dedicated per-task Git worktrees and have a Changes review tab with clean-only merge; changes can be saved, merged, discarded and cleaned up in the app.
 
-M2 provider support is integrated across the desktop shell and React frontend: Claude, Codex, shared ACP (Gemini/Kimi), configured OpenAI-compatible API adapters, endpoint/keyring settings, and unmanaged PTY terminals are available. M3 adds the unified permission policy and approvals inbox. Memory, and advanced orchestration remain roadmap work. M4 adds usage, limits, automatic provider choice and handing tasks over; M5 adds project memory and the MCP server.
+M2 provider support is integrated across the desktop shell and React frontend: Claude, Codex, shared ACP (Gemini/Kimi), configured OpenAI-compatible API adapters, endpoint/keyring settings, and unmanaged PTY terminals are available. M3 adds the unified permission policy and approvals inbox. M4 adds usage, limits, automatic provider choice and handing tasks over. M5 adds project memory and the MCP server. Advanced orchestration remains roadmap work.
 
 The stack is Rust 2024 with Tokio, Tauri v2, React 19, TypeScript, and Vite. SQLite is embedded through `rusqlite` (bundled SQLite), and serde defines the IPC/persistence formats.
 

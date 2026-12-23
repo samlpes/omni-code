@@ -161,6 +161,10 @@ export function TaskView(props: {
           task={task}
           sessionId={sessions[sessions.length - 1]?.id ?? null}
           live={sessions.some((s) => s.live)}
+          onEnd={async () => {
+            await api.endTaskSessions(task.id);
+            return null;
+          }}
           onChanged={settled}
           onAsked={(id) => setTab({ kind: "session", id })}
         />

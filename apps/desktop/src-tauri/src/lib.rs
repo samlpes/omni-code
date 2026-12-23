@@ -72,6 +72,7 @@ pub fn run() {
             sessions::send_message,
             sessions::interrupt_session,
             sessions::stop_session,
+            sessions::end_task_sessions,
             sessions::attach_session,
             sessions::detach_session,
             sessions::approve_request,

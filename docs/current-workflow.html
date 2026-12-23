@@ -175,7 +175,7 @@
     <div class="branch-arrows" aria-hidden="true"><div class="arrow"></div><div class="arrow"></div></div>
 
     <article class="node">
-      <div class="step"><span class="number">4</span><div><h2>Open the <span class="ui">+</span> tab and choose how to run</h2><p>For the managed path, select the provider, optional model, and permission mode; then click <span class="ui">Start agent</span>. Read the permission-mode hint before launching.</p></div></div>
+      <div class="step"><span class="number">4</span><div><h2>Open the <span class="ui">+</span> tab and choose how to run</h2><p>For the managed path, select the provider, optional model, and permission mode; then click <span class="ui">Start agent</span>. Read the permission-mode hint before launching. <span class="ui">Permissions</span> at the top of the project sets the usual choice and any exceptions. Codex cannot ask while it works, so its mode sets fixed limits instead.</p></div></div>
     </article>
     <div class="arrow" aria-hidden="true"></div>
 
@@ -185,7 +185,7 @@
         <p>Chat with the agent while Omni-Code records history and shows streamed responses, tool activity, edits, token use, and cost when supplied.</p>
         <div class="loop">
           <div class="mini"><strong>Send and follow up</strong><span>Enter sends; Shift+Enter adds a line. Messages sent while busy are queued.</span></div>
-          <div class="mini"><strong>Review approvals</strong><span>Read each requested action, then choose Allow or Deny.</span></div>
+          <div class="mini"><strong>Review approvals</strong><span>Answer in the chat, or in <b>Approvals</b> in the sidebar, which lists requests from every task.</span></div>
           <div class="mini"><strong>Control the run</strong><span>Stop turn interrupts current work. End session stops the process; another message resumes it.</span></div>
         </div>
         <div class="return">↩ Send another message whenever you want to refine the result</div>
@@ -204,7 +204,7 @@
     <div class="arrow" aria-hidden="true"></div>
 
     <article class="node">
-      <div class="step"><span class="number">6</span><div><h2>Accept, refine, or finish</h2><p>Send a follow-up if changes are needed. To merge, end the task&apos;s agent sessions and commit or stash any uncommitted edits in both the task and main checkouts. Then click <span class="ui">Merge into [branch]</span> and confirm. Omni-Code keeps the task branch and worktree; it never pushes or deletes them.</p></div></div>
+      <div class="step"><span class="number">6</span><div><h2>Accept, refine, or finish</h2><p>Send a follow-up if changes are needed. When happy, click <span class="ui">End agent</span>, <span class="ui">Save changes</span>, then <span class="ui">Merge into [branch]</span>. Your main project must have no unsaved Git changes. If both sides changed the same lines, nothing is merged and you can ask the agent to combine them. <span class="ui">Clean up</span> removes a merged copy; <span class="ui">Discard</span> permanently deletes unwanted work. Nothing is ever pushed.</p></div></div>
     </article>
   </section>
 
@@ -221,7 +221,8 @@
     <article class="note">
       <h2>Not currently done inside Omni-Code</h2>
       <ul>
-        <li><strong>No automatic commit, stash, discard, or conflict-resolution UI.</strong> Merge requires clean, committed checkouts; conflicts are aborted for external resolution.</li>
+        <li><strong>No manual conflict editor.</strong> The agent can combine overlapping changes, or you can do it in your own editor.</li>
+        <li><strong>Not every action asks.</strong> Claude runs harmless commands, and anything your own Claude settings allow, without asking.</li>
         <li><strong>No automatic Changes refresh</strong>; use Refresh manually.</li>
         <li>Large change sets are capped at <strong>1 MiB</strong>; inspect the rest in a terminal.</li>
         <li>Removing a project leaves files on disk, but removes its tasks, sessions, and history from Omni-Code.</li>
@@ -229,7 +230,7 @@
     </article>
   </section>
 
-  <footer>Checked against the current React interface on 16 December 2026: App.tsx, TaskView.tsx, Chat.tsx, Settings.tsx, and Review.tsx. Offline, self-contained, and safe to print.</footer>
+  <footer>Checked against the current React interface on 24 December 2026: App.tsx, TaskView.tsx, Chat.tsx, Settings.tsx, Review.tsx, Approvals.tsx, and Permissions.tsx. Offline, self-contained, and safe to print.</footer>
 </main>
 </body>
 </html>

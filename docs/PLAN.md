@@ -74,7 +74,7 @@ omni-code/
 `AgentEvent` is the normalized stream: `Text`, `Thinking`, `ToolCall`, `ToolResult`, `FileEdit`, `ApprovalRequest`, `Usage`, `RateLimit`, `Done`, `Error`. Every adapter translates its native output into it.
 
 **2. Per-provider integration (MVP)**. Each needs to be checked against the CLI's current version during implementation.
-- **Claude Code**: `claude -p --input-format stream-json --output-format stream-json --verbose`, plus `--mcp-config` (our MCP server) and `--permission-prompt-tool` pointing at our MCP approval tool. Usage and cost come from `result` events.
+- **Claude Code**: `claude -p --input-format stream-json --output-format stream-json --verbose`, plus `--mcp-config` (our MCP server, M5) and `--permission-prompt-tool stdio` for approvals. Usage and cost come from `result` events.
 - **Codex**: `codex app-server` (JSON-RPC, approvals as requests) if available, else `codex exec --json`. The policy maps to `--sandbox` / `--ask-for-approval`.
 - **Gemini / Antigravity**: ACP (Agent Client Protocol, JSON-RPC over stdio) via the shared `acp.rs` module, with `session/request_permission` routed to the policy engine. The Kimi CLI also speaks ACP, so it can use the same module later.
 - **OpenAI-compatible API**: `reqwest` + SSE streaming to DeepSeek, Moonshot/Kimi, OpenRouter and Ollama. Configured as base URL + key + model list. It runs inside `omni-agentloop`, so tools and policy are fully native.
@@ -88,7 +88,7 @@ omni-code/
 - Lead agent: a chosen provider gets a planner system prompt and MCP tools `create_subtask`, `assign`, `await_result`, `read_memory`. The orchestrator runs the subtasks and returns the results.
 - Race: N providers, same prompt, separate worktrees, then a side-by-side diff comparison, with optional "judge" agent scoring.
 
-**5. Policy.** Per-project `omni-policy.toml` with categories `read`, `write_in_project`, `write_outside`, `shell`, `network`, `git_push`, each set to allow/ask/deny, plus command allow-lists. One approvals inbox in the UI. Adapter mapping: Claude via permission-prompt MCP tool, ACP via request_permission, Codex via app-server approvals or sandbox flags, API agent loop natively. A PTY session can't be enforced, so the UI labels it "unmanaged".
+**5. Policy.** Per project, stored in the app database (not a project file, which an agent could edit to grant itself permissions), with categories `read`, `write_in_project`, `write_outside`, `shell`, `network`, `git_push`, each set to allow/ask/deny, plus command allow-lists. One approvals inbox in the UI. Adapter mapping: Claude via its stream-json control channel (`--permission-prompt-tool stdio`), ACP via request_permission, Codex via sandbox flags (app-server approvals later), API agent loop natively. A PTY session can't be enforced, so the UI labels it "unmanaged".
 
 **6. Usage & quota.** Each `Usage` event is stored per provider/account. A rolling-window model per subscription (e.g. 5h and weekly windows, configurable) is combined with hard signals from rate-limit errors and messages. Router fallback is driven by `omni-usage::availability(provider)`. Dashboard: spend, tokens and window status per provider.
 
@@ -102,7 +102,7 @@ omni-code/
 1. **M0 Scaffold**: workspace, Tauri+React app, SQLite migrations, CI matrix (Win/macOS/Linux) with `cargo test`, `clippy` and a Tauri build.
 2. **M1 First agent end to end**: Claude adapter, session manager, chat pane with streaming, tool-call rendering and persisted history.
 3. **M2 All MVP providers**: Codex, ACP/Gemini, OpenAI-compatible + agent loop, PTY fallback pane, provider settings and detection screen.
-4. **M3 Workspace & policy**: in-place/worktree choice, diff review and merge, policy engine, approvals inbox, adapter mappings.
+4. **M3 Workspace & policy**: in-place/worktree choice, diff review and merge, policy engine, approvals inbox, adapter mappings. **Done.**
 5. **M4 Usage & routing**: usage capture, quota windows, dashboard, rule-based routing with automatic fallback.
 6. **M5 Memory & MCP**: project memory, handoff packets, built-in MCP server wired into Claude, Codex and Gemini sessions.
 7. **M6 Advanced orchestration**: lead-agent delegation, then parallel race and compare with optional judge.
@@ -124,4 +124,4 @@ omni-code/
 - Kimi Code CLI (2.10) speaks ACP (`kimi acp`), so it was added as a fourth CLI provider on the shared ACP client. Gemini CLI (0.50) uses `gemini --acp`.
 - Antigravity: no CLI was installed on the dev machine, so it is still open. Any CLI can already run in a terminal tab.
 - Codex uses `exec --json` per turn (simpler, documented). The app-server comparison is still open. Codex was not installed on the dev machine, so the adapter is built from the documented format and needs a check against a real stream.
-- Approvals: ACP permission requests and the API agent loop's gated tools already show Allow/Deny cards in the chat. The unified policy layer (M3) will decide them automatically where the policy allows.
+- Approvals: ACP permission requests and the API agent loop's gated tools already show Allow/Deny cards in the chat. The unified policy layer (M3, done) decides them automatically where the policy allows; the rest also appear in the approvals inbox.

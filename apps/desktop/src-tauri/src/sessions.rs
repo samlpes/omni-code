@@ -5,7 +5,7 @@
 //! message per ~16 ms frame so token streaming doesn't flood IPC.
 
 use crate::AppState;
-use crate::commands::CmdResult;
+use crate::commands::{CmdError, CmdResult};
 use omni_adapters::Detection;
 use omni_core::{ProviderId, Session, SessionId, SessionOptions, TaskId};
 use omni_orchestrator::{Envelope, PendingApproval, StartRequest};
@@ -21,6 +21,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 const FRAME: Duration = Duration::from_millis(16);
 const MAX_BATCH: usize = 512;
+const END_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub struct Subscriptions {
@@ -113,6 +114,20 @@ pub fn stop_session(state: State<'_, AppState>, session_id: SessionId) -> CmdRes
     Ok(state.manager.stop(session_id)?)
 }
 
+/// Ends every running agent of a task and waits until their processes are gone.
+#[tauri::command]
+pub async fn end_task_sessions(state: State<'_, AppState>, task_id: TaskId) -> CmdResult<()> {
+    let sessions = state.store().list_sessions(task_id)?;
+    let ids: Vec<SessionId> = sessions.into_iter().map(|s| s.id).collect();
+    if state.manager.stop_and_wait(&ids, END_TIMEOUT).await {
+        Ok(())
+    } else {
+        Err(CmdError::Invalid(
+            "The agent is still stopping. Try again in a moment".into(),
+        ))
+    }
+}
+
 /// Streams a session's history and live events to `on_event`. Returns a
 /// subscription id for `detach_session`.
 #[tauri::command(async)]
@@ -130,7 +145,7 @@ pub fn attach_session(
             reset: true,
             events: history,
         })
-        .map_err(|e| crate::commands::CmdError::Invalid(e.to_string()))?;
+        .map_err(|e| CmdError::Invalid(e.to_string()))?;
 
     let manager = state.manager.clone();
     let task = tauri::async_runtime::spawn(async move {

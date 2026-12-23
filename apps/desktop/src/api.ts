@@ -209,6 +209,9 @@ export const api = {
   interruptSession: (sessionId: string) => invoke<void>("interrupt_session", { sessionId }),
   stopSession: (sessionId: string) => invoke<void>("stop_session", { sessionId }),
 
+  /** Ends every running agent of a task and waits until they are gone. */
+  endTaskSessions: (taskId: string) => invoke<void>("end_task_sessions", { taskId }),
+
   approveRequest: (sessionId: string, requestId: string, approved: boolean) =>
     invoke<void>("approve_request", { sessionId, requestId, approved }),
 

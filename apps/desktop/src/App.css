@@ -211,3 +211,4 @@ input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); }
 .approval.blocked { border-color: var(--border); background: var(--panel); opacity: 0.75; }
 .permissions { max-width: none; flex: none; max-height: 60vh; overflow-y: auto; }
 .override-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+.review button { white-space: nowrap; }

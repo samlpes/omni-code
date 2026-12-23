@@ -19,10 +19,12 @@ export function Review(props: {
   sessionId: string | null;
   /** An agent of this task is running. */
   live: boolean;
+  /** Ends every running agent of this task. */
+  onEnd: () => Promise<null>;
   onChanged: () => void;
   onAsked: (sessionId: string) => void;
 }) {
-  const { task, sessionId, live, onChanged, onAsked } = props;
+  const { task, sessionId, live, onEnd, onChanged, onAsked } = props;
   const [review, setReview] = useState<WorkspaceReview | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -176,7 +178,11 @@ export function Review(props: {
       </div>
       {live && (
         <div className="notice info">
-          An agent is still running on this task. Click &quot;End session&quot; in its chat before saving, merging or discarding.
+          An agent is still open on this task. End it before saving, merging or discarding. You can resume it later by
+          sending a message in its chat.{" "}
+          <button className="small-btn" onClick={() => run(onEnd)} disabled={busy}>
+            {busy ? "Ending…" : "End agent"}
+          </button>
         </div>
       )}
       {error && <div className="notice error">{error}</div>}

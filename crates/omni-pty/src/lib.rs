@@ -2,12 +2,20 @@
 //! terminal; Omni-Code passes bytes through and cannot see or enforce what the
 //! agent does, so these sessions are labelled "unmanaged" in the UI.
 
+use omni_process::Tree;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// Time a program gets to end by itself after a hang-up.
+const HANG_UP_GRACE: Duration = Duration::from_millis(500);
+/// Time to collect the last output after the program has ended.
+const DRAIN: Duration = Duration::from_millis(500);
 
 #[derive(Debug, thiserror::Error)]
 pub enum PtyError {
@@ -37,8 +45,29 @@ pub enum Output {
 
 struct Term {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    /// Input for the writer thread: a program that stops reading must block
+    /// neither the caller nor other terminals.
+    input: Sender<String>,
     killer: Box<dyn ChildKiller + Send + Sync>,
+    tree: Tree,
+    cwd: PathBuf,
+}
+
+impl Term {
+    /// Asks the program to end, like closing a terminal window.
+    fn hang_up(&mut self) {
+        let _ = self.killer.kill();
+    }
+
+    /// Kills the program, and on Unix also the foreground job, which an
+    /// interactive shell runs in a process group of its own.
+    fn kill(&self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.master.process_group_leader() {
+            Tree::adopt(pid as u32).kill();
+        }
+        self.tree.kill();
+    }
 }
 
 #[derive(Default, Clone)]
@@ -68,22 +97,42 @@ impl PtyManager {
         let mut child = pair.slave.spawn_command(cmd).map_err(err)?;
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().map_err(err)?;
-        let writer = pair.master.take_writer().map_err(err)?;
+        let mut writer = pair.master.take_writer().map_err(err)?;
+        let (input, input_rx) = channel::<String>();
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         self.terms().insert(
             id,
             Term {
                 master: pair.master,
-                writer,
+                input,
                 killer: child.clone_killer(),
+                tree: Tree::adopt(child.process_id().unwrap_or(0)),
+                cwd: spec.cwd,
             },
         );
+        std::thread::Builder::new()
+            .name(format!("pty-{id}-write"))
+            .spawn(move || {
+                for data in input_rx {
+                    if writer
+                        .write_all(data.as_bytes())
+                        .and_then(|()| writer.flush())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(err)?;
 
-        let on_output = Arc::new(Mutex::new(on_output));
+        // Taken by the waiter for the final `Exit`; nothing is emitted after it.
+        let on_output = Arc::new(Mutex::new(Some(on_output)));
         let emit = on_output.clone();
-        let reader_thread = std::thread::Builder::new()
+        let (drained, drained_rx) = channel::<()>();
+        std::thread::Builder::new()
             .name(format!("pty-{id}-read"))
             .spawn(move || {
+                let _drained = drained; // dropped when the output ends
                 let mut buf = [0u8; 16 * 1024];
                 let mut pending: Vec<u8> = Vec::new();
                 loop {
@@ -93,9 +142,10 @@ impl PtyManager {
                             pending.extend_from_slice(&buf[..n]);
                             let text = take_utf8(&mut pending);
                             if !text.is_empty() {
-                                (*emit.lock().unwrap_or_else(|p| p.into_inner()))(Output::Data(
-                                    text,
-                                ));
+                                match &mut *emit.lock().unwrap_or_else(|p| p.into_inner()) {
+                                    Some(f) => f(Output::Data(text)),
+                                    None => break,
+                                }
                             }
                         }
                     }
@@ -111,18 +161,21 @@ impl PtyManager {
                 let code = child.wait().ok().map(|s| s.exit_code());
                 let term = terms.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
                 drop(term);
-                let _ = reader_thread.join();
-                (*on_output.lock().unwrap_or_else(|p| p.into_inner()))(Output::Exit(code));
+                // A background program may hold the terminal open for good.
+                let _ = drained_rx.recv_timeout(DRAIN);
+                let f = on_output.lock().unwrap_or_else(|p| p.into_inner()).take();
+                if let Some(mut f) = f {
+                    f(Output::Exit(code));
+                }
             })
             .map_err(err)?;
         Ok(id)
     }
 
     pub fn write(&self, id: u64, data: &str) -> Result<(), PtyError> {
-        let mut terms = self.terms();
-        let t = terms.get_mut(&id).ok_or(PtyError::NotFound(id))?;
-        t.writer.write_all(data.as_bytes()).map_err(err)?;
-        t.writer.flush().map_err(err)
+        let terms = self.terms();
+        let t = terms.get(&id).ok_or(PtyError::NotFound(id))?;
+        t.input.send(data.to_owned()).map_err(err)
     }
 
     pub fn resize(&self, id: u64, cols: u16, rows: u16) -> Result<(), PtyError> {
@@ -131,16 +184,46 @@ impl PtyManager {
         t.master.resize(size(cols, rows)).map_err(err)
     }
 
-    /// Kills the program; the reader thread then reports `Exit`.
+    /// Hangs up and kills the program if it ignores that; `Exit` follows.
     pub fn close(&self, id: u64) -> Result<(), PtyError> {
         let mut terms = self.terms();
         let t = terms.get_mut(&id).ok_or(PtyError::NotFound(id))?;
-        t.killer.kill().map_err(err)
+        t.hang_up();
+        drop(terms);
+        let terms = self.terms.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(HANG_UP_GRACE);
+            if let Some(t) = terms.lock().unwrap_or_else(|p| p.into_inner()).get(&id) {
+                t.kill();
+            }
+        });
+        Ok(())
     }
 
+    /// Closes every terminal opened in `dir` or below it.
+    pub fn close_under(&self, dir: &Path) {
+        let ids: Vec<u64> = self
+            .terms()
+            .iter()
+            .filter(|(_, t)| t.cwd.starts_with(dir))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            let _ = self.close(id);
+        }
+    }
+
+    /// Ends every terminal before returning (app shutdown).
     pub fn close_all(&self) {
         for t in self.terms().values_mut() {
-            let _ = t.killer.kill();
+            t.hang_up();
+        }
+        let deadline = Instant::now() + HANG_UP_GRACE;
+        while !self.terms().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for t in self.terms().values() {
+            t.kill();
         }
     }
 }
@@ -155,7 +238,7 @@ fn size(cols: u16, rows: u16) -> PtySize {
 }
 
 /// `.cmd`/`.bat` shims (npm-installed CLIs on Windows) must run through cmd.exe.
-fn windows_shim(program: &std::path::Path, args: &[String]) -> CommandBuilder {
+fn windows_shim(program: &Path, args: &[String]) -> CommandBuilder {
     let ext = program
         .extension()
         .and_then(|e| e.to_str())
@@ -206,7 +289,6 @@ fn take_utf8(buf: &mut Vec<u8>) -> String {
 mod tests {
     use super::*;
     use std::sync::mpsc;
-    use std::time::Duration;
 
     #[test]
     fn utf8_split_across_reads() {
@@ -248,5 +330,51 @@ mod tests {
             }
         }
         assert!(text.contains("hi-from-pty"), "{text:?}");
+    }
+
+    #[cfg(unix)]
+    fn open_sh(m: &PtyManager, script: &str) -> (u64, mpsc::Receiver<Output>) {
+        let (tx, rx) = mpsc::channel();
+        let spec = Spec {
+            program: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: std::env::temp_dir(),
+            cols: 80,
+            rows: 24,
+        };
+        let id = m.open(spec, move |o| drop(tx.send(o))).unwrap();
+        (id, rx)
+    }
+
+    #[cfg(unix)]
+    fn wait_exit(rx: &mpsc::Receiver<Output>) {
+        while !matches!(
+            rx.recv_timeout(Duration::from_secs(10)).expect("no exit"),
+            Output::Exit(_)
+        ) {}
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_is_reported_while_a_background_program_holds_the_terminal() {
+        let m = PtyManager::default();
+        let (_, rx) = open_sh(&m, "trap '' HUP; sleep 5 & exit 0");
+        wait_exit(&rx);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_kills_programs_that_ignore_the_hang_up_and_input_never_blocks() {
+        let m = PtyManager::default();
+        let (id, rx) = open_sh(&m, "trap '' HUP; echo up; while :; do sleep 1; done");
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Ok(Output::Data(_))
+        ));
+        m.write(id, &"x".repeat(1 << 20)).unwrap(); // the program never reads
+        m.close_under(&std::env::temp_dir().join("elsewhere"));
+        m.close_under(&std::env::temp_dir());
+        wait_exit(&rx);
+        assert!(m.write(id, "x").is_err());
     }
 }

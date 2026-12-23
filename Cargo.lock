@@ -2705,6 +2705,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "omni-core",
+ "omni-process",
  "serde",
  "serde_json",
  "similar",
@@ -2721,6 +2722,7 @@ dependencies = [
  "ignore",
  "omni-adapters",
  "omni-core",
+ "omni-process",
  "regex",
  "reqwest 0.12.28",
  "serde_json",
@@ -2779,9 +2781,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "omni-process"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "omni-pty"
 version = "0.1.0"
 dependencies = [
+ "omni-process",
  "portable-pty",
  "thiserror 2.0.21",
 ]

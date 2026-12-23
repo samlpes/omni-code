@@ -28,7 +28,7 @@ pub struct EndpointView {
     has_key: bool,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_endpoints(state: State<'_, AppState>) -> CmdResult<Vec<EndpointView>> {
     let lookup = key_lookup();
     Ok(state
@@ -44,7 +44,7 @@ pub fn list_endpoints(state: State<'_, AppState>) -> CmdResult<Vec<EndpointView>
 
 /// Creates or updates an endpoint. `api_key`: `None` keeps the stored key,
 /// an empty string deletes it.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_endpoint(
     state: State<'_, AppState>,
     endpoint: Endpoint,
@@ -84,7 +84,7 @@ pub fn save_endpoint(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_endpoint(state: State<'_, AppState>, name: String) -> CmdResult<()> {
     state.store().remove_endpoint(&name)?;
     if let Ok(e) = entry(&name) {

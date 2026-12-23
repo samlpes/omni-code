@@ -105,7 +105,7 @@ pub fn stop_session(state: State<'_, AppState>, session_id: SessionId) -> CmdRes
 
 /// Streams a session's history and live events to `on_event`. Returns a
 /// subscription id for `detach_session`.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn attach_session(
     state: State<'_, AppState>,
     session_id: SessionId,

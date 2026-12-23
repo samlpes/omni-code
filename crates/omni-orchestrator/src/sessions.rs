@@ -8,16 +8,18 @@
 
 use omni_adapters::{AgentAdapter, AgentInput, AgentSession, Detection, SessionSpec};
 use omni_core::{
-    AgentEvent, Isolation, ProviderId, Session, SessionId, SessionOptions, SessionStatus, TaskId,
-    TaskStatus,
+    AgentEvent, Isolation, ProjectId, ProviderId, Session, SessionId, SessionOptions,
+    SessionStatus, TaskId, TaskStatus,
 };
 use omni_store::{Store, StoreError};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 
 const STREAM_CAPACITY: usize = 4096;
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One event as delivered to subscribers. `seq` is `None` for ephemeral deltas.
 #[derive(Debug, Clone, Serialize)]
@@ -78,12 +80,27 @@ struct State {
 
 struct Live {
     generation: u64,
+    task_id: TaskId,
+    /// A turn is in progress.
+    busy: bool,
     input: mpsc::UnboundedSender<AgentInput>,
 }
 
 struct SessionStream {
     sender: broadcast::Sender<Envelope>,
     recording: Mutex<()>,
+    /// Held while a message is sent, so that two quick messages to a stopped
+    /// session cannot each start an agent.
+    sending: tokio::sync::Mutex<()>,
+}
+
+impl State {
+    /// Whether another session of `task` than `id` is in the middle of a turn.
+    fn others_busy(&self, task: TaskId, id: SessionId) -> bool {
+        self.live
+            .iter()
+            .any(|(other, l)| *other != id && l.task_id == task && l.busy)
+    }
 }
 
 impl SessionManager {
@@ -172,15 +189,16 @@ impl SessionManager {
     /// was stopped, crashed, or the app restarted), a new agent process is
     /// started that resumes the provider-side conversation.
     pub async fn send(&self, id: SessionId, text: String) -> Result<()> {
+        let stream = self.shared.stream(id);
+        let _sending = stream.sending.lock().await;
         let session = self.shared.store.get_session(id)?;
         if self.is_live(id) {
             self.shared
                 .record(id, AgentEvent::User { text: text.clone() });
-            let delivered = self
-                .state()
-                .live
-                .get(&id)
-                .is_some_and(|l| l.input.send(AgentInput::Message(text.clone())).is_ok());
+            let delivered = self.state().live.get_mut(&id).is_some_and(|l| {
+                l.busy = l.input.send(AgentInput::Message(text.clone())).is_ok();
+                l.busy
+            });
             if delivered {
                 self.shared
                     .set_task_status(session.task_id, TaskStatus::Running);
@@ -247,6 +265,49 @@ impl SessionManager {
                 let _ = l.input.send(AgentInput::Shutdown);
             }
         }
+    }
+
+    /// Stops the given sessions and waits until their processes have ended.
+    /// `false` if some are still running after `timeout`.
+    pub async fn stop_and_wait(&self, ids: &[SessionId], timeout: Duration) -> bool {
+        for &id in ids {
+            if self.is_live(id) {
+                let _ = self.stop(id);
+            }
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        while ids.iter().any(|&id| self.is_live(id)) {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
+    }
+
+    /// Stops a project's agents, then removes it with its tasks and sessions.
+    pub async fn remove_project(&self, id: ProjectId) -> Result<()> {
+        let store = &self.shared.store;
+        let mut sessions = Vec::new();
+        for task in store.list_tasks(id)? {
+            sessions.extend(store.list_sessions(task.id)?.into_iter().map(|s| s.id));
+        }
+        if !self.stop_and_wait(&sessions, STOP_TIMEOUT).await {
+            return Err(OrchestratorError::Unsupported(
+                "Some agents of this project are still stopping. Try again in a moment.".into(),
+            ));
+        }
+        store.remove_project(id)?;
+        let mut st = self.state();
+        for id in sessions {
+            st.streams.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// Ids of every running session.
+    pub fn live_sessions(&self) -> Vec<SessionId> {
+        self.state().live.keys().copied().collect()
     }
 
     pub fn is_live(&self, id: SessionId) -> bool {
@@ -330,7 +391,15 @@ impl SessionManager {
             let generation = st.next_generation;
             st.stopping.remove(&session.id);
             // Replacing an older entry drops its sender, which ends that process.
-            st.live.insert(session.id, Live { generation, input });
+            st.live.insert(
+                session.id,
+                Live {
+                    generation,
+                    task_id: session.task_id,
+                    busy: true,
+                    input,
+                },
+            );
             generation
         };
         tokio::spawn(pump(
@@ -361,6 +430,7 @@ impl Shared {
                 Arc::new(SessionStream {
                     sender: broadcast::channel(STREAM_CAPACITY).0,
                     recording: Mutex::new(()),
+                    sending: Default::default(),
                 })
             })
             .clone()
@@ -412,7 +482,15 @@ async fn pump(
     while let Some(ev) = events.recv().await {
         match &ev {
             AgentEvent::Done { .. } => {
-                shared.set_task_status(task_id, TaskStatus::AwaitingReview);
+                let mut st = shared.state();
+                if let Some(l) = st.live.get_mut(&session_id)
+                    && l.generation == generation
+                {
+                    l.busy = false;
+                }
+                if !st.others_busy(task_id, session_id) {
+                    shared.set_task_status(task_id, TaskStatus::AwaitingReview);
+                }
             }
             AgentEvent::Exited { code } => exit_code = Some(*code),
             _ => {}
@@ -427,7 +505,7 @@ async fn pump(
     // Only the current run may update shared state; a newer run of this
     // session may already have replaced us. The final status is stored before
     // the session leaves `live`, so `is_live() == false` implies it is visible.
-    let clean = {
+    let (clean, others_busy) = {
         let mut st = shared.state();
         if st.live.get(&session_id).map(|l| l.generation) != Some(generation) {
             return;
@@ -442,8 +520,11 @@ async fn pump(
             },
         );
         st.live.remove(&session_id);
-        clean
+        (clean, st.others_busy(task_id, session_id))
     };
+    if others_busy {
+        return; // the task is still being worked on
+    }
     // If a turn was still in progress it never completed.
     let running = shared
         .store

@@ -274,3 +274,98 @@ async fn missing_binary_marks_session_errored() {
     let events = store.list_events(sessions[0].id).unwrap();
     assert!(matches!(events[0].1, AgentEvent::Error { .. }));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quick_messages_to_a_stopped_session_start_one_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = fake_claude(dir.path());
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let adapter: Arc<dyn AgentAdapter> = Arc::new(ClaudeAdapter::with_binary(&script));
+    let mgr = SessionManager::new(store.clone(), vec![adapter]);
+    let project = store.add_project("p", dir.path()).unwrap();
+    let task = store
+        .create_task(project.id, "t", "hi", None, Isolation::InPlace)
+        .unwrap();
+    let req = StartRequest {
+        task_id: task.id,
+        ..Default::default()
+    };
+    let session = mgr.start(req).await.unwrap();
+    assert!(
+        mgr.stop_and_wait(&[session.id], Duration::from_secs(10))
+            .await
+    );
+
+    let sends: Vec<_> = (0..4)
+        .map(|i| {
+            let mgr = mgr.clone();
+            tokio::spawn(async move { mgr.send(session.id, format!("m{i}")).await })
+        })
+        .collect();
+    for s in sends {
+        s.await.unwrap().unwrap();
+    }
+    wait_until("all turns", || {
+        let events = store.list_events(session.id).unwrap();
+        events
+            .iter()
+            .filter(|(_, e)| matches!(e, AgentEvent::Done { .. }))
+            .count()
+            >= 4
+    })
+    .await;
+    let args = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
+    // At most the first launch (it may have been stopped before logging) and one more.
+    assert!(args.lines().count() <= 2, "{args}");
+
+    mgr.remove_project(project.id).await.unwrap();
+    assert!(!mgr.is_live(session.id));
+    assert!(store.get_session(session.id).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_stays_running_until_all_its_sessions_are_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = fake_claude(dir.path());
+    let silent = dir.path().join("silent");
+    std::fs::write(&silent, "#!/bin/sh\ncat > /dev/null\n").unwrap();
+    std::fs::set_permissions(&silent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let mgr = SessionManager::new(
+        store.clone(),
+        vec![
+            Arc::new(ClaudeAdapter::with_binary(&script)) as Arc<dyn AgentAdapter>,
+            Arc::new(omni_adapters::acp::AcpAdapter::kimi().with_binary(&silent)),
+        ],
+    );
+    let project = store.add_project("p", dir.path()).unwrap();
+    let task = store
+        .create_task(project.id, "t", "hi", None, Isolation::InPlace)
+        .unwrap();
+    let start = |provider| {
+        mgr.start(StartRequest {
+            task_id: task.id,
+            provider: Some(provider),
+            ..Default::default()
+        })
+    };
+    let busy = start(ProviderId::Kimi).await.unwrap();
+    let quick = start(ProviderId::ClaudeCode).await.unwrap();
+    wait_until("the quick session's turn", || {
+        let events = store.list_events(quick.id).unwrap();
+        events
+            .iter()
+            .any(|(_, e)| matches!(e, AgentEvent::Done { .. }))
+    })
+    .await;
+    let status = || store.get_task(task.id).unwrap().status;
+    assert_eq!(status(), TaskStatus::Running);
+    let wait = Duration::from_secs(10);
+    assert!(mgr.stop_and_wait(&[quick.id], wait).await);
+    assert_eq!(status(), TaskStatus::Running);
+    assert!(mgr.stop_and_wait(&[busy.id], wait).await);
+    wait_until("the task to settle", || {
+        status() == TaskStatus::AwaitingReview
+    })
+    .await;
+}

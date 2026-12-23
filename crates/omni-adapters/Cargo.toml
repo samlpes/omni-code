@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+omni-process.workspace = true
 omni-core.workspace = true
 tokio.workspace = true
 async-trait.workspace = true

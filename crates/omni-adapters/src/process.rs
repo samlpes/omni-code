@@ -9,13 +9,16 @@
 use crate::bin::command;
 use crate::{AdapterError, AgentInput, AgentSession};
 use omni_core::AgentEvent;
+use omni_process::Tree;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 pub(crate) const EVENT_BUFFER: usize = 1024;
 const STDERR_TAIL: usize = 4096;
@@ -38,14 +41,26 @@ pub(crate) trait Protocol: Send + 'static {
     fn on_input(&mut self, input: AgentInput) -> Vec<Out>;
 }
 
-pub(crate) struct Spawned {
-    pub child: Child,
-    pub stdin: ChildStdin,
-    pub stdout: ChildStdout,
-    pub tail: StderrTail,
+/// How long to wait for output still held open after a process has ended.
+const DRAIN: Duration = Duration::from_secs(2);
+/// How long a process may linger after closing its stdout.
+const LINGER: Duration = Duration::from_secs(5);
+
+/// A running agent process and everything it started.
+pub(crate) struct Proc {
+    child: Child,
+    tree: Tree,
+    lines: Lines<BufReader<ChildStdout>>,
+    tail: StderrTail,
+    status: Option<std::io::Result<ExitStatus>>,
+    drain_until: Option<Instant>,
 }
 
-pub(crate) fn spawn(program: &Path, args: &[String], cwd: &Path) -> Result<Spawned, AdapterError> {
+pub(crate) fn spawn(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+) -> Result<(Proc, ChildStdin), AdapterError> {
     let mut cmd = command(program);
     cmd.args(args)
         .current_dir(cwd)
@@ -53,19 +68,66 @@ pub(crate) fn spawn(program: &Path, args: &[String], cwd: &Path) -> Result<Spawn
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|source| AdapterError::Spawn {
+    let (mut child, tree) = Tree::spawn(&mut cmd).map_err(|source| AdapterError::Spawn {
         program: program.display().to_string(),
         source,
     })?;
     let stdin = child.stdin.take().expect("stdin piped");
     let stdout = child.stdout.take().expect("stdout piped");
     let tail = StderrTail::collect(child.stderr.take().expect("stderr piped"));
-    Ok(Spawned {
+    let proc = Proc {
         child,
-        stdin,
-        stdout,
+        tree,
+        lines: BufReader::new(stdout).lines(),
         tail,
-    })
+        status: None,
+        drain_until: None,
+    };
+    Ok((proc, stdin))
+}
+
+impl Proc {
+    /// The next stdout line, or `None` when the process is done. Once the
+    /// process itself exits, its leftovers are killed so that they cannot hold
+    /// stdout open, and what is already buffered is still returned.
+    /// Cancel-safe.
+    pub async fn next_line(&mut self) -> Option<String> {
+        if self.drain_until.is_none() {
+            tokio::select! {
+                biased;
+                line = self.lines.next_line() => return line.ok().flatten(),
+                status = self.child.wait() => {
+                    self.status = Some(status);
+                    self.tree.kill();
+                    self.drain_until = Some(Instant::now() + DRAIN);
+                }
+            }
+        }
+        let until = self.drain_until.expect("set above");
+        let line = tokio::time::timeout_at(until, self.lines.next_line()).await;
+        line.ok()?.ok().flatten()
+    }
+
+    pub fn kill(&mut self) {
+        self.tree.kill();
+        let _ = self.child.start_kill();
+    }
+
+    /// Waits (bounded) for the end; returns the exit status and stderr tail.
+    pub async fn finish(mut self) -> (std::io::Result<ExitStatus>, String) {
+        let status = match self.status.take() {
+            Some(s) => s,
+            None => match tokio::time::timeout(LINGER, self.child.wait()).await {
+                Ok(s) => s,
+                Err(_) => {
+                    self.kill();
+                    self.child.wait().await
+                }
+            },
+        };
+        self.tree.kill();
+        (status, self.tail.finish().await)
+    }
 }
 
 /// Keeps a bounded tail of a process's stderr for error reports.
@@ -94,9 +156,11 @@ impl StderrTail {
         Self { text, task }
     }
 
-    /// Waits for stderr to close and returns the tail.
-    pub async fn finish(self) -> String {
-        let _ = self.task.await;
+    /// Waits (bounded) for stderr to close and returns the tail.
+    async fn finish(mut self) -> String {
+        if tokio::time::timeout(DRAIN, &mut self.task).await.is_err() {
+            self.task.abort();
+        }
         let t = self.text.lock().unwrap_or_else(|p| p.into_inner());
         t.trim().to_string()
     }
@@ -125,17 +189,11 @@ pub(crate) fn run<P: Protocol>(
     cwd: &Path,
     mut protocol: P,
 ) -> Result<AgentSession, AdapterError> {
-    let Spawned {
-        mut child,
-        mut stdin,
-        stdout,
-        tail,
-    } = spawn(program, args, cwd)?;
+    let (mut proc, mut stdin) = spawn(program, args, cwd)?;
     let (events_tx, events_rx) = mpsc::channel(EVENT_BUFFER);
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<AgentInput>();
 
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
         let mut killed = false;
         let mut alive = apply(protocol.start(), &mut stdin, &events_tx).await;
         while alive {
@@ -147,22 +205,22 @@ pub(crate) fn run<P: Protocol>(
                     }
                     Some(i) => alive = apply(protocol.on_input(i), &mut stdin, &events_tx).await,
                 },
-                line = lines.next_line() => match line {
-                    Ok(Some(l)) if l.trim().is_empty() => {}
-                    Ok(Some(l)) => alive = apply(protocol.on_line(&l), &mut stdin, &events_tx).await,
-                    _ => break, // stdout closed: the process is ending
+                line = proc.next_line() => match line {
+                    Some(l) if l.trim().is_empty() => {}
+                    Some(l) => alive = apply(protocol.on_line(&l), &mut stdin, &events_tx).await,
+                    None => break, // the process is ending
                 },
             }
         }
         if !alive {
             killed = true; // nobody listens any more
         }
+        input_rx.close(); // later messages must fail, so the session relaunches
         if killed {
-            let _ = child.start_kill();
+            proc.kill();
         }
         drop(stdin);
-        let status = child.wait().await;
-        let tail = tail.finish().await;
+        let (status, tail) = proc.finish().await;
         if let Some(message) = exit_error(&status, killed, &tail) {
             let _ = events_tx.send(AgentEvent::Error { message }).await;
         }
@@ -196,4 +254,69 @@ async fn apply(outs: Vec<Out>, stdin: &mut ChildStdin, events: &mpsc::Sender<Age
         }
     }
     true
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    struct Echo;
+    impl Protocol for Echo {
+        fn on_line(&mut self, line: &str) -> Vec<Out> {
+            vec![Out::Event(AgentEvent::Text {
+                text: line.into(),
+                delta: false,
+            })]
+        }
+        fn on_input(&mut self, _: AgentInput) -> Vec<Out> {
+            Vec::new()
+        }
+    }
+
+    fn sh(script: &str) -> AgentSession {
+        let args = ["-c".to_string(), script.to_string()];
+        run(Path::new("sh"), &args, &std::env::temp_dir(), Echo).unwrap()
+    }
+
+    async fn next(s: &mut AgentSession) -> Option<AgentEvent> {
+        tokio::time::timeout(Duration::from_secs(10), s.events.recv())
+            .await
+            .expect("the driver hung")
+    }
+
+    #[tokio::test]
+    async fn exit_is_reported_while_a_grandchild_holds_the_pipes() {
+        let mut s = sh("sleep 60 & echo last; exit 3");
+        assert!(
+            matches!(next(&mut s).await, Some(AgentEvent::Text { text, .. }) if text == "last")
+        );
+        assert!(matches!(next(&mut s).await, Some(AgentEvent::Error { .. })));
+        assert_eq!(
+            next(&mut s).await,
+            Some(AgentEvent::Exited { code: Some(3) })
+        );
+        assert!(s.input.send(AgentInput::Interrupt).is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_kills_grandchildren() {
+        let mut s = sh("sleep 60 & echo $!; wait");
+        let Some(AgentEvent::Text { text: pid, .. }) = next(&mut s).await else {
+            panic!("no pid");
+        };
+        s.input.send(AgentInput::Shutdown).unwrap();
+        assert_eq!(next(&mut s).await, Some(AgentEvent::Exited { code: None }));
+        for _ in 0..100 {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            if !alive.success() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the grandchild survived");
+    }
 }

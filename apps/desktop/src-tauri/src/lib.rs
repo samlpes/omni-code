@@ -10,7 +10,11 @@ use omni_orchestrator::SessionManager;
 use omni_store::Store;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::Manager;
+
+/// How long quitting may wait for agents to end.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Shared engine state handed to every command.
 pub struct AppState {
@@ -85,7 +89,11 @@ pub fn run() {
     app.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
             let state = handle.state::<AppState>();
-            state.manager.stop_all();
+            // Agents end in the background; exiting earlier would orphan them.
+            tauri::async_runtime::block_on(async {
+                let live = state.manager.live_sessions();
+                state.manager.stop_and_wait(&live, EXIT_TIMEOUT).await;
+            });
             state.terminals.close_all();
         }
     });

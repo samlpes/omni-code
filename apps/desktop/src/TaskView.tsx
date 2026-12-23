@@ -13,16 +13,9 @@ import {
 } from "./api";
 import { Chat } from "./Chat";
 import { Review } from "./Review";
+import { addTerm, closeTerm, useTerms } from "./terminals";
 // xterm.js is large; load it only when a terminal is opened.
 const TerminalPane = lazy(() => import("./Terminal").then((m) => ({ default: m.TerminalPane })));
-
-interface Term {
-  key: string;
-  preset: string;
-  label: string;
-  cwd: string;
-  exited: boolean;
-}
 
 type Tab = { kind: "session"; id: string } | { kind: "term"; key: string } | { kind: "review" } | { kind: "launcher" };
 
@@ -36,7 +29,7 @@ export function TaskView(props: {
 }) {
   const { task, cwd, endpoints, onError, onTaskChanged } = props;
   const [sessions, setSessions] = useState<Session[]>([]);
-  const [terms, setTerms] = useState<Term[]>([]);
+  const terms = useTerms(task.id);
   const [tab, setTab] = useState<Tab>({ kind: "launcher" });
 
   const refresh = useCallback(
@@ -67,7 +60,6 @@ export function TaskView(props: {
   }, [refresh, onTaskChanged]);
 
   const openTerminal = (preset: string) => {
-    const key = `t${Date.now()}`;
     const label = TERMINAL_PRESETS.find((p) => p.value === preset)?.label ?? preset;
     // Worktree tasks work in their own checkout, created by the first session.
     const termCwd = task.isolation === "worktree" ? sessions[sessions.length - 1]?.cwd : cwd;
@@ -75,14 +67,16 @@ export function TaskView(props: {
       onError("Start a session first: this task's git worktree is created by its first session.");
       return;
     }
-    setTerms((ts) => [...ts, { key, preset, label, cwd: termCwd, exited: false }]);
+    const key = addTerm({ taskId: task.id, preset, label, cwd: termCwd });
     setTab({ kind: "term", key });
   };
 
   const closeTerminal = (key: string) => {
-    setTerms((ts) => ts.filter((t) => t.key !== key));
+    closeTerm(key);
     setTab((cur) => (cur.kind === "term" && cur.key === key ? { kind: "launcher" } : cur));
   };
+
+  const activeTerm = tab.kind === "term" ? terms.find((t) => t.key === tab.key) : undefined;
 
   return (
     <div className="task-view">
@@ -134,21 +128,16 @@ export function TaskView(props: {
         </button>
       </div>
 
-      {/* Terminals stay mounted while hidden so their programs keep running. */}
-      {terms.map((t) => (
-        <div key={t.key} className="pane" hidden={!(tab.kind === "term" && tab.key === t.key)}>
+      {activeTerm && (
+        <div key={activeTerm.key} className="pane">
           <div className="notice info small">
             Unmanaged terminal: Omni-Code cannot track usage or enforce permissions here.
           </div>
           <Suspense fallback={<div className="muted small">Loading terminal…</div>}>
-            <TerminalPane
-              cwd={t.cwd}
-              preset={t.preset}
-              onExit={() => setTerms((ts) => ts.map((x) => (x.key === t.key ? { ...x, exited: true } : x)))}
-            />
+            <TerminalPane term={activeTerm} />
           </Suspense>
         </div>
-      ))}
+      )}
 
       {tab.kind === "launcher" && (
         <Launcher

@@ -119,6 +119,7 @@ impl AgentAdapter for ApiAdapter {
             tools: tools::definitions(),
             messages: Mutex::new(history::rebuild(&spec.history)),
             approvals: Mutex::default(),
+            background: Default::default(),
         });
         tokio::spawn(drive(shared, input_rx));
         Ok(AgentSession {
@@ -141,6 +142,7 @@ struct Shared {
     messages: Mutex<Vec<Value>>,
     /// Open approval requests, answered by `AgentInput::Approve`.
     approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    background: tools::Background,
 }
 
 impl Shared {
@@ -378,7 +380,7 @@ async fn run_call(shared: &Shared, call: &api::Call) -> String {
             }
         }
     }
-    let out = tools::execute(&call.name, &args, &shared.root).await;
+    let out = tools::execute(&call.name, &args, &shared.root, &shared.background).await;
     if let Some(edit) = out.edit {
         shared.emit(edit).await;
     }

@@ -287,7 +287,7 @@ export function providerKey(p: ProviderId): string {
 }
 
 export function providerLabel(p: ProviderId | null): string {
-  if (!p) return "Auto (routing)";
+  if (!p) return "Claude Code (default)";
   switch (p.kind) {
     case "claude_code":
       return "Claude Code";

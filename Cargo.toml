@@ -13,6 +13,7 @@ omni-core = { path = "crates/omni-core" }
 omni-store = { path = "crates/omni-store" }
 omni-adapters = { path = "crates/omni-adapters" }
 omni-agentloop = { path = "crates/omni-agentloop" }
+omni-process = { path = "crates/omni-process" }
 omni-pty = { path = "crates/omni-pty" }
 omni-orchestrator = { path = "crates/omni-orchestrator" }
 omni-workspace = { path = "crates/omni-workspace" }
@@ -33,6 +34,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 regex = "1"
 ignore = "0.4"
 portable-pty = "0.9"
+libc = "0.2"
+windows-sys = "0.61"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 
 [profile.release]

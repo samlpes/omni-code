@@ -69,8 +69,10 @@ pub fn add_project(state: State<'_, AppState>, root: String) -> CmdResult<Projec
 }
 
 #[tauri::command]
-pub fn remove_project(state: State<'_, AppState>, id: ProjectId) -> CmdResult<()> {
-    Ok(state.store().remove_project(id)?)
+pub async fn remove_project(state: State<'_, AppState>, id: ProjectId) -> CmdResult<()> {
+    let root = state.store().get_project(id)?.root;
+    state.terminals.close_under(&root);
+    Ok(state.manager.remove_project(id).await?)
 }
 
 #[tauri::command]

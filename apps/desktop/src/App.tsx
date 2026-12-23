@@ -16,6 +16,7 @@ import {
 } from "./api";
 import { Settings } from "./Settings";
 import { TaskView } from "./TaskView";
+import { closeTermsOf } from "./terminals";
 import "./App.css";
 
 function errText(e: unknown): string {
@@ -151,7 +152,9 @@ export default function App() {
             onError={showError}
             onRemove={() =>
               guard(async () => {
+                const tasks = await api.listTasks(project.id);
                 await api.removeProject(project.id);
+                closeTermsOf(tasks.map((t) => t.id));
                 await refreshProjects();
               })
             }

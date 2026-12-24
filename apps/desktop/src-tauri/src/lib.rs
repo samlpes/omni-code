@@ -2,6 +2,8 @@ mod commands;
 mod notes;
 mod providers;
 mod sessions;
+#[cfg(unix)]
+mod shell_path;
 mod team;
 mod terminal;
 mod usage;
@@ -35,6 +37,8 @@ impl AppState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(unix)]
+    shell_path::adopt();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())

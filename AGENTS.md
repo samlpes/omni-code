@@ -258,7 +258,7 @@ This applies only to communication. Code, code comments, commit messages, and te
 
 ## Planned architecture and invariants
 
-The remaining roadmap is M7 packaging.
+M7 packaging is under way: `.github/workflows/installers.yml` builds and tries out unsigned installers. Signing, an auto-updater and settings import/export are open.
 
 When implementing roadmap items:
 

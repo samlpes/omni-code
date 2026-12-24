@@ -106,7 +106,7 @@ omni-code/
 5. **M4 Usage & routing**: usage capture, quota windows, dashboard, rule-based routing with automatic fallback. **Done**, with keyword rules, and asking before a switch by default.
 6. **M5 Memory & MCP**: project memory, handoff packets, built-in MCP server wired into Claude, Codex, ACP and API sessions. **Done**; Codex and Gemini not yet tried live.
 7. **M6 Advanced orchestration**: lead-agent delegation, then parallel race and compare with optional judge. **Done**; tried live with Claude and Kimi only.
-8. **M7 Packaging**: Tauri bundles (msi/dmg/AppImage+deb), auto-updater (optional), settings import/export.
+8. **M7 Packaging**: Tauri bundles (NSIS setup/dmg/AppImage+deb), auto-updater (optional), settings import/export. Unsigned installers are built on GitHub; the rest is open.
 
 ## Verification
 - **Adapter unit tests**: replay recorded JSONL/ACP streams from `fixtures/streams/` through each parser and assert the normalized `AgentEvent` sequences, without needing real CLIs.

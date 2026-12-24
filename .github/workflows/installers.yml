@@ -47,7 +47,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libdbus-1-dev pkg-config xdg-utils xvfb
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libdbus-1-dev pkg-config xdg-utils xvfb dbus
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -105,9 +105,10 @@ jobs:
       - name: Try it (Linux)
         if: runner.os == 'Linux'
         run: |
+          # GTK waits 25 s for a session bus, which every desktop has.
           try() {
             code=0
-            XDG_DATA_HOME=$1 timeout 15 xvfb-run -a "${@:2}" || code=$?
+            XDG_DATA_HOME=$1 timeout 20 dbus-run-session -- xvfb-run -a "${@:2}" || code=$?
             test $code -eq 124 # still running when the time was up
             test -f "$1/dev.omnicode.desktop/omni.db"
           }

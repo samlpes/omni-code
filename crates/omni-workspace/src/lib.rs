@@ -616,7 +616,10 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut child = Command::new("git")
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash from the GUI app
+    let mut child = cmd
         .arg("-C")
         .arg(cwd)
         .args(args)

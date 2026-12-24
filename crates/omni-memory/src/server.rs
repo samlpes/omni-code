@@ -166,6 +166,7 @@ mod tests {
             task: TaskId::new(),
             provider: ProviderId::Kimi,
             preset: Default::default(),
+            lead: false,
         });
         let (url, token) = (grant.url.clone(), grant.token.clone());
         let client = reqwest::Client::new();

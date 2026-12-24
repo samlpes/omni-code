@@ -119,14 +119,18 @@ export function Review(props: {
   const done = task.status === "done";
   const blocked = loading || busy || live;
   const target = task.target_branch;
+  /** Subtasks go into the lead agent's copy. */
+  const targetName = target?.startsWith("omni/") ? "the lead's copy" : (target ?? "original branch");
   const confirmations: Record<Confirm, { text: string; label: string; go: () => void }> = {
     merge: {
-      text: `Merge this task's work into ${target}? The separate copy is kept until you clean it up.`,
+      text: `Merge this task's work into ${targetName}? The separate copy is kept until you clean it up.`,
       label: "Merge",
       go: merge,
     },
     discard: {
       text: `Permanently delete this task's separate copy and its branch${
+        task.kind === "lead" ? ", with those of its unfinished parts" : ""
+      }${
         review?.patch ? ", including every change listed below" : ""
       }? This cannot be undone.${done ? " Work already merged into your project stays there." : " Your main project is not touched."}`,
       label: "Delete everything",
@@ -171,7 +175,7 @@ export function Review(props: {
               disabled={blocked || !review || unsaved || !target}
               title={unsaved ? "Save the changes first" : undefined}
             >
-              Merge into {target ?? "original branch"}
+              Merge into {targetName}
             </button>
           )}
         </div>

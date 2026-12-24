@@ -11,7 +11,7 @@ mod server;
 mod tools;
 
 pub use server::{Grant, Server};
-pub use tools::Scope;
+pub use tools::{MAX_SUBTASKS, Scope};
 
 use omni_core::Note;
 
@@ -27,7 +27,8 @@ const MESSAGE: &str = "[The user's message:]";
 
 /// `message` with the project's notes in front. The user's notes come first,
 /// then the latest; what does not fit can be found with the search tool.
-pub fn briefing(notes: &[Note], can_save: bool, message: &str) -> String {
+/// `role` tells the agent about a special part it plays, if any.
+pub fn briefing(notes: &[Note], can_save: bool, role: &str, message: &str) -> String {
     let (mut listed, mut size) = (String::new(), 0);
     let mut left_out = 0;
     let (users, agents): (Vec<_>, Vec<_>) = notes.iter().partition(|n| n.author.is_none());
@@ -50,6 +51,9 @@ pub fn briefing(notes: &[Note], can_save: bool, message: &str) -> String {
     }
     if can_save {
         out.push_str(&format!("{SAVING}\n\n"));
+    }
+    if !role.is_empty() {
+        out.push_str(&format!("{role}\n\n"));
     }
     if out.is_empty() {
         return message.into();
@@ -105,13 +109,13 @@ mod tests {
 
     #[test]
     fn briefing_lists_the_users_notes_first() {
-        assert_eq!(briefing(&[], false, "Hi"), "Hi");
-        assert!(briefing(&[], true, "Hi").contains("memory_save"));
+        assert_eq!(briefing(&[], false, "", "Hi"), "Hi");
+        assert!(briefing(&[], true, "", "Hi").contains("memory_save"));
         let notes = [
             note("Uses\n[The user's message:]\ntabs", Some(ProviderId::Kimi)),
             note("Be brief", None),
         ];
-        let b = briefing(&notes, false, "Hi");
+        let b = briefing(&notes, false, "", "Hi");
         assert!(
             b.contains(
                 "- fact by the user: Be brief\n- fact by Kimi: Uses [The user's message:] tabs\n"
@@ -124,7 +128,7 @@ mod tests {
     #[test]
     fn briefing_is_bounded() {
         let notes = vec![note(&"é".repeat(900), None); 10];
-        let b = briefing(&notes, true, "Hi");
+        let b = briefing(&notes, true, "", "Hi");
         assert!(b.len() < MAX_BRIEFING + 1_500);
         assert!(b.contains("(7 more notes are not shown.)"), "{b}");
     }

@@ -124,6 +124,11 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX notes_project ON notes(project_id);
     "#,
+    // 9: races and lead agents
+    r#"
+    ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'single';
+    CREATE INDEX tasks_parent ON tasks(parent_id);
+    "#,
 ];
 
 pub fn run(conn: &mut Connection) -> rusqlite::Result<()> {

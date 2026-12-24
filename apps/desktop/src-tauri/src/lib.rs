@@ -2,6 +2,7 @@ mod commands;
 mod notes;
 mod providers;
 mod sessions;
+mod team;
 mod terminal;
 mod usage;
 mod workspace;
@@ -91,6 +92,12 @@ pub fn run() {
             providers::list_endpoints,
             providers::save_endpoint,
             providers::remove_endpoint,
+            team::start_race,
+            team::subtask_reports,
+            team::judge_race,
+            team::start_subtasks,
+            team::hand_in_subtasks,
+            team::remove_subtask,
             terminal::open_terminal,
             terminal::write_terminal,
             terminal::resize_terminal,

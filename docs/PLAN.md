@@ -85,8 +85,8 @@ omni-code/
 **4. Orchestration**, delivered in stages:
 - Manual: pick provider/account/model per task or session.
 - Rules: an ordered TOML/JSON rule list (`match: {tags, path_glob, task_kind}` → `prefer: [providers]`). Fallback triggers on `RateLimit`, quota exhausted or a missing CLI.
-- Lead agent: a chosen provider gets a planner system prompt and MCP tools `create_subtask`, `assign`, `await_result`, `read_memory`. The orchestrator runs the subtasks and returns the results.
-- Race: N providers, same prompt, separate worktrees, then a side-by-side diff comparison, with optional "judge" agent scoring.
+- Lead agent: gets instructions with its first message and the MCP tools `subtask_propose` and `subtask_list`. The user starts the proposed subtasks; the orchestrator merges their work into the lead's worktree and sends the results as a message. There is no waiting tool, because it would run into tool timeouts and invite polling.
+- Race: N providers, same prompt, separate worktrees, then a list of results with their diffs, with an optional "judge" agent that compares them.
 
 **5. Policy.** Per project, stored in the app database (not a project file, which an agent could edit to grant itself permissions), with categories `read`, `write_in_project`, `write_outside`, `shell`, `network`, `git_push`, each set to allow/ask/deny, plus command allow-lists. One approvals inbox in the UI. Adapter mapping: Claude via its stream-json control channel (`--permission-prompt-tool stdio`), ACP via request_permission, Codex via sandbox flags (app-server approvals later), API agent loop natively. A PTY session can't be enforced, so the UI labels it "unmanaged".
 
@@ -105,7 +105,7 @@ omni-code/
 4. **M3 Workspace & policy**: in-place/worktree choice, diff review and merge, policy engine, approvals inbox, adapter mappings. **Done.**
 5. **M4 Usage & routing**: usage capture, quota windows, dashboard, rule-based routing with automatic fallback. **Done**, with keyword rules, and asking before a switch by default.
 6. **M5 Memory & MCP**: project memory, handoff packets, built-in MCP server wired into Claude, Codex, ACP and API sessions. **Done**; Codex and Gemini not yet tried live.
-7. **M6 Advanced orchestration**: lead-agent delegation, then parallel race and compare with optional judge.
+7. **M6 Advanced orchestration**: lead-agent delegation, then parallel race and compare with optional judge. **Done**; tried live with Claude and Kimi only.
 8. **M7 Packaging**: Tauri bundles (msi/dmg/AppImage+deb), auto-updater (optional), settings import/export.
 
 ## Verification

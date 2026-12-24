@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, APPROVAL_LABEL, Endpoint, fmtTokens, HANDOFF_START, Session } from "./api";
+import { api, APPROVAL_LABEL, Endpoint, fmtTokens, FOLDED, Session } from "./api";
 import { applyBatch, ChatItem, ChatState, emptyChat, pendingApprovals, toolSummary } from "./chatState";
 import { Diff } from "./Diff";
 import { LimitCard } from "./LimitCard";
@@ -166,15 +166,17 @@ function Item({ item, onApprove }: { item: ChatItem; onApprove: (requestId: stri
           {item.diff && <Diff text={item.diff} />}
         </details>
       );
-    case "user":
-      if (item.text.startsWith(HANDOFF_START))
+    case "user": {
+      const folded = FOLDED.find(([start]) => item.text.startsWith(start));
+      if (folded)
         return (
           <details className="msg user">
-            <summary>Took over from another agent (summary it was given)</summary>
+            <summary>{folded[1]}</summary>
             {item.text}
           </details>
         );
       return <div className="msg user">{item.text}</div>;
+    }
     case "text":
       return <div className="msg assistant">{item.text}</div>;
     case "thinking":

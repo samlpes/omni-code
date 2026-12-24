@@ -8,12 +8,15 @@ import {
   EndpointView,
   Isolation,
   PendingApproval,
+  Preset,
+  PRESETS,
   Project,
   ProviderId,
   providerChoices,
   providerKey,
   providerLabel,
   Task,
+  TaskKind,
 } from "./api";
 import { Approvals } from "./Approvals";
 import { Memory } from "./Memory";
@@ -196,6 +199,7 @@ export default function App() {
             project={project}
             endpoints={endpoints}
             onError={showError}
+            waiting={approvals.map((a) => a.task_id)}
             focus={focus?.projectId === project.id ? focus : null}
             onRemove={() =>
               guard(async () => {
@@ -223,9 +227,11 @@ function ProjectView(props: {
   endpoints: Endpoint[];
   onError: (msg: string) => void;
   onRemove: () => void;
+  /** Tasks whose agent is paused until the user answers. */
+  waiting: string[];
   focus: Focus | null;
 }) {
-  const { project, endpoints, onError, onRemove, focus } = props;
+  const { project, endpoints, onError, onRemove, waiting, focus } = props;
   const [tasks, setTasks] = useState<Task[]>([]);
   const [selected, setSelected] = useState<string | null>(focus?.taskId ?? null);
   const [panel, setPanel] = useState<"agents" | "memory" | "permissions" | null>(null);
@@ -244,7 +250,21 @@ function ProjectView(props: {
     refreshTasks();
   }, [refreshTasks]);
 
+  // Agents of other tasks work in the background; notice when they end.
+  const working = tasks.some((t) => t.status === "running");
+  useEffect(() => {
+    if (!working) return;
+    const timer = setInterval(refreshTasks, 3000);
+    return () => clearInterval(timer);
+  }, [working, refreshTasks]);
+
   const task = tasks.find((t) => t.id === selected) ?? null;
+  const subtasksOf = (id: string) =>
+    tasks.filter((t) => t.parent_id === id).sort((a, b) => a.created_at.localeCompare(b.created_at));
+  /** Proposals are shown on the lead's Team page only. */
+  const listed = tasks
+    .filter((t) => !t.parent_id)
+    .flatMap((t) => [t, ...subtasksOf(t.id).filter((s) => s.status !== "draft")]);
 
   return (
     <div className="project">
@@ -304,12 +324,17 @@ function ProjectView(props: {
             />
           )}
           <ul className="tasks">
-            {tasks.map((t) => (
-              <li key={t.id} className={t.id === selected ? "active" : ""} onClick={() => setSelected(t.id)}>
+            {listed.map((t) => (
+              <li
+                key={t.id}
+                className={`${t.id === selected ? "active" : ""} ${t.parent_id ? "subtask" : ""}`}
+                onClick={() => setSelected(t.id)}
+              >
                 <div className="task-title">{t.title}</div>
                 <div className="task-meta">
                   <span className={`badge ${t.status}`}>{t.status.replace("_", " ")}</span>
-                  <span>{providerLabel(t.provider)}</span>
+                  <span>{t.kind === "race" ? "Several agents" : providerLabel(t.provider)}</span>
+                  {t.kind === "lead" && <span>lead</span>}
                   {t.isolation === "worktree" && <span>worktree</span>}
                 </div>
               </li>
@@ -323,6 +348,9 @@ function ProjectView(props: {
             <TaskView
               key={task.id}
               task={task}
+              subtasks={subtasksOf(task.id)}
+              waiting={waiting}
+              onOpenTask={setSelected}
               cwd={project.root}
               endpoints={endpoints}
               onError={onError}
@@ -349,10 +377,32 @@ function NewTaskForm(props: {
   const choices: ProviderId[] = providerChoices(props.endpoints);
   const [provider, setProvider] = useState("");
   const [isolation, setIsolation] = useState<Isolation>("in_place");
+  const [way, setWay] = useState<TaskKind>("single");
+  /** Agents of a race, by key. */
+  const [racers, setRacers] = useState<string[]>([]);
+  const [mode, setMode] = useState<Preset>("ask");
+  const [busy, setBusy] = useState(false);
+  const { projectId, onError } = props;
+
+  useEffect(() => {
+    api
+      .projectPolicy(projectId)
+      .then((p) => setMode(p.preset === "read_only" ? "ask" : p.preset))
+      .catch((e) => onError(errText(e)));
+  }, [projectId, onError]);
+
+  /** Codex cannot ask, so it could not do anything. */
+  const canRace = (p: ProviderId) => p.kind !== "codex" || mode !== "ask";
+  const racing = choices.filter((c) => canRace(c) && racers.includes(providerKey(c)));
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setBusy(true);
     try {
+      if (way === "race") {
+        props.onCreated(await api.startRace(projectId, title, prompt, racing, mode));
+        return;
+      }
       props.onCreated(
         await api.createTask({
           project_id: props.projectId,
@@ -360,10 +410,13 @@ function NewTaskForm(props: {
           prompt,
           provider: choices.find((c) => providerKey(c) === provider) ?? null,
           isolation,
+          lead: way === "lead",
         }),
       );
     } catch (err) {
       props.onError(errText(err));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -376,7 +429,46 @@ function NewTaskForm(props: {
         value={prompt}
         onChange={(e) => setPrompt(e.target.value)}
       />
-      <div className="row">
+      <select value={way} aria-label="Who works on it" onChange={(e) => setWay(e.target.value as TaskKind)}>
+        <option value="single">One agent</option>
+        <option value="race">Several agents, I keep the best result</option>
+        <option value="lead">A lead agent that can suggest helpers</option>
+      </select>
+      {way === "race" && (
+        <>
+          <div className="racers">
+            {choices.map((c) => {
+              const key = providerKey(c);
+              const on = racing.includes(c);
+              return (
+                <label className="check" key={key}>
+                  <input
+                    type="checkbox"
+                    checked={on}
+                    disabled={!canRace(c) || (!on && racing.length >= 4)}
+                    onChange={() => setRacers(on ? racers.filter((r) => r !== key) : [...racers, key])}
+                  />
+                  {providerLabel(c)}
+                </label>
+              );
+            })}
+          </div>
+          <select value={mode} aria-label="Permissions" onChange={(e) => setMode(e.target.value as Preset)}>
+            {PRESETS.filter((p) => p.value !== "read_only").map((p) => (
+              <option key={p.value} value={p.value} title={p.hint}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+          <div className="muted small">
+            Choose 2 to 4. They start at once, and each does the whole task, so this uses more of your limits.
+          </div>
+        </>
+      )}
+      {way === "lead" && (
+        <div className="muted small">Works in a separate copy (Git worktree). Helpers start only when you agree.</div>
+      )}
+      <div className="row" hidden={way === "race"}>
         <select value={provider} onChange={(e) => setProvider(e.target.value)} title="Default agent for this task">
           <option value="">{providerLabel(null)}</option>
           {choices.map((c) => (
@@ -385,13 +477,13 @@ function NewTaskForm(props: {
             </option>
           ))}
         </select>
-        <select value={isolation} onChange={(e) => setIsolation(e.target.value as Isolation)}>
+        <select hidden={way === "lead"} value={isolation} onChange={(e) => setIsolation(e.target.value as Isolation)}>
           <option value="in_place">In place</option>
           <option value="worktree">Git worktree</option>
         </select>
       </div>
-      <button type="submit" disabled={!title.trim()}>
-        Create task
+      <button type="submit" disabled={busy || !title.trim() || (way === "race" && racing.length < 2)}>
+        {way !== "race" ? "Create task" : busy ? "Starting…" : `Start ${racing.length || ""} agents`}
       </button>
     </form>
   );

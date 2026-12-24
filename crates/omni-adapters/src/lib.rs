@@ -64,6 +64,12 @@ pub(crate) fn own_tool(name: &str, input: &serde_json::Value) -> Option<(Approva
             let text = input["text"].as_str().unwrap_or_default();
             Some((ApprovalKind::Memory, format!("Save a note: {text}")))
         }
+        // Nothing starts before the user agrees.
+        "subtask_propose" => {
+            let title = input["title"].as_str().unwrap_or_default();
+            Some((ApprovalKind::Read, format!("Propose a subtask: {title}")))
+        }
+        "subtask_list" => Some((ApprovalKind::Read, "List the subtasks".into())),
         _ => None,
     }
 }

@@ -283,6 +283,7 @@ async fn uses_the_project_notes() {
         task,
         provider: omni_core::ProviderId::OpenAiCompat("mock".into()),
         preset: Default::default(),
+        lead: false,
     });
     let args = r#"{"kind":"fact","text":"Uses tabs"}"#;
     let call = json!({"choices": [{"delta": {"tool_calls": [

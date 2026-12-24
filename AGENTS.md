@@ -6,7 +6,7 @@ Omni-Code is a cross-platform desktop workbench for running Claude Code, Codex, 
 
 Milestones M0 (scaffold) and M1 (Claude Code streaming chat) are implemented. The UI supports projects, tasks, multiple sessions per task, provider detection, live Claude chat, queued follow-ups, interruption, stopping/resuming conversations, tool-call rendering, and token/cost display. Worktree tasks run in dedicated per-task Git worktrees and have a Changes review tab with clean-only merge; changes can be saved, merged, discarded and cleaned up in the app.
 
-M2 provider support is integrated across the desktop shell and React frontend: Claude, Codex, shared ACP (Gemini/Kimi), configured OpenAI-compatible API adapters, endpoint/keyring settings, and unmanaged PTY terminals are available. M3 adds the unified permission policy and approvals inbox. M4 adds usage, limits, automatic provider choice and handing tasks over. M5 adds project memory and the MCP server. Advanced orchestration remains roadmap work.
+M2 provider support is integrated across the desktop shell and React frontend: Claude, Codex, shared ACP (Gemini/Kimi), configured OpenAI-compatible API adapters, endpoint/keyring settings, and unmanaged PTY terminals are available. M3 adds the unified permission policy and approvals inbox. M4 adds usage, limits, automatic provider choice and handing tasks over. M5 adds project memory and the MCP server. M6 adds races (several agents on one task) and lead agents that propose subtasks. Packaging remains roadmap work.
 
 The stack is Rust 2024 with Tokio, Tauri v2, React 19, TypeScript, and Vite. SQLite is embedded through `rusqlite` (bundled SQLite), and serde defines the IPC/persistence formats.
 
@@ -35,6 +35,7 @@ apps/desktop/
   src/Approvals.tsx                Approvals inbox
   src/Permissions.tsx              Project permission editor
   src/Memory.tsx                   Project memory: list, add, edit, delete notes
+  src/Team.tsx                     Attempts of a race, subtasks of a lead agent
   src/Usage.tsx                    Usage totals and limits
   src/RoutingForm.tsx              Project agent order, limit behavior, rules
   src/LimitCard.tsx                Offers other agents after a limit
@@ -49,6 +50,7 @@ apps/desktop/
     src/lib.rs                     Tauri setup, adapter registry, command registration
     src/commands.rs                Project/task commands and shared command errors
     src/sessions.rs                Session commands, approvals, and Channel streaming
+    src/team.rs                    Races and subtasks
     src/providers.rs               Endpoint settings and OS-keyring API keys
     src/terminal.rs                PTY commands and Channel output
     tauri.conf.json                Window, frontend build, and bundle configuration
@@ -140,6 +142,11 @@ The Cargo workspace uses resolver 3 and includes `crates/*` plus `apps/desktop/s
 - Run-generation numbers prevent an old process's pump from overwriting state for a newer run of the same session.
 - Sending to a stopped/crashed session relaunches it with the latest stored native conversation id and prior event history; API adapters rebuild their request context from that history. A task with no provider is routed (see below).
 - `set_adapter`/`remove_adapter` support endpoint configuration at runtime without changing running sessions. Provider probes run concurrently, and `approve` forwards approval decisions to live agents.
+- `team.rs` runs races and lead agents (`TaskKind::{Race, Lead}`; children point to them by `Task.parent_id`).
+  Race: 2 to 4 worktree tasks with the same prompt; `judge` starts a `read_only` session on the parent with anonymous, capped patches.
+  Lead: always in a worktree, with the extra MCP tools `subtask_propose` (creates a Draft child, starts nothing; at most 4 open) and `subtask_list`. Only the user starts subtasks (`start_subtasks`, which first commits the lead's work). Their worktrees are nested in the lead's, so always get a task's checkout from `SessionManager::home`, never from `project.root`.
+  When a turn ends (`turn_ended`, spawned by the pump) and every started subtask has finished normally, `hand_in` commits and merges them into the lead's branch and sends the lead one message with the results; conflicts are left to the lead. A subtask that failed, was interrupted or hit a limit waits for the user, who can also hand in by hand (needed after an app restart, since `waiting` is in memory only). A lead is told only after a subtask's turn has ended, which prevents endless loops.
+  `git worktree remove` silently deletes nested worktrees, so `Workspace::clean_up` refuses while any exist, and `SessionManager::{discard, clean_up}` handle subtasks first.
 - `routing.rs` picks the provider for tasks without one (first matching rule, then the order; skips providers that are missing, signed out or limited), lists `alternatives`, and on a limit continues with the next provider if the project says `switch`. `continue_with` ends the old session, starts a new one in the same `cwd` with the summary from `handoff.rs`, and logs `SwitchedTo` in the old one. Switching never loosens permissions; Codex is skipped for "Ask first" because it can't ask.
 - `track_usage` writes `usage_log` (kept when a project is removed) and `provider_state`. `Quota` events are stored per provider only: never logged or broadcast.
 - Worktree tasks call `Workspace::prepare` before creating the session and store the isolated path as `Session.cwd`, so all adapters resume in the same checkout. In-place tasks keep the project root. Delegation and racing are not implemented here yet.
@@ -251,7 +258,7 @@ This applies only to communication. Code, code comments, commit messages, and te
 
 ## Planned architecture and invariants
 
-The remaining roadmap is M6 lead-agent delegation and parallel race/compare → M7 packaging.
+The remaining roadmap is M7 packaging.
 
 When implementing roadmap items:
 

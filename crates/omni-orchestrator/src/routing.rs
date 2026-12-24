@@ -109,7 +109,7 @@ impl SessionManager {
 
 /// Codex cannot ask, so "Ask first" would leave it unable to change anything.
 /// It is not chosen for such a session, rather than given more freedom.
-fn can_work_in(p: &ProviderId, mode: Option<&str>) -> bool {
+pub(crate) fn can_work_in(p: &ProviderId, mode: Option<&str>) -> bool {
     *p != ProviderId::Codex || mode == Some("plan") || Preset::of_session(mode) != Preset::Ask
 }
 

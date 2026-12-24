@@ -132,6 +132,8 @@ pub enum ApprovalKind {
     Shell,
     Network,
     GitPush,
+    /// Add to the project's shared notes, which live in the app.
+    Memory,
     Other,
 }
 

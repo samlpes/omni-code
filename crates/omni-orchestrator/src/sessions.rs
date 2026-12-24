@@ -6,7 +6,7 @@
 //! Subscribers combine `Store::list_events` with the live stream and drop
 //! duplicates by `seq` (see `Envelope`).
 
-use omni_adapters::{AgentAdapter, AgentInput, AgentSession, Detection, SessionSpec};
+use omni_adapters::{AgentAdapter, AgentInput, AgentSession, Detection, SessionSpec, ToolServer};
 use omni_core::{
     AgentEvent, ApprovalKind, Isolation, Project, ProjectId, ProviderId, Session, SessionId,
     SessionOptions, SessionStatus, Task, TaskId, TaskStatus,
@@ -70,6 +70,8 @@ pub(crate) struct Shared {
     /// Whether a provider could be used when it was last probed.
     pub(crate) usable: Mutex<HashMap<ProviderId, bool>>,
     workspace: omni_workspace::Workspace,
+    /// Started with the first agent.
+    memory: tokio::sync::OnceCell<omni_memory::Server>,
     state: Mutex<State>,
     /// Every open request, oldest first.
     approvals: watch::Sender<Vec<PendingApproval>>,
@@ -133,6 +135,7 @@ impl SessionManager {
                 adapters: Mutex::new(adapters),
                 usable: Mutex::default(),
                 workspace: Default::default(),
+                memory: Default::default(),
                 state: Mutex::default(),
                 approvals: watch::Sender::default(),
             }),
@@ -436,7 +439,13 @@ impl SessionManager {
         record_user: bool,
     ) -> Result<()> {
         let adapter = self.adapter(&session.provider)?;
+        let grant = self.shared.grant(session).await;
+        let message = self.shared.with_notes(session, grant.is_some(), &first);
         let spec = SessionSpec {
+            tools: grant.as_ref().map(|g| ToolServer {
+                url: g.url.clone(),
+                token: g.token.clone(),
+            }),
             cwd: session.cwd.clone(),
             model: session.model.clone(),
             options: session.options.clone(),
@@ -460,14 +469,9 @@ impl SessionManager {
         shared.set_session_status(session.id, SessionStatus::Active);
         shared.set_task_status(session.task_id, TaskStatus::Running);
         if record_user {
-            shared.record(
-                session.id,
-                AgentEvent::User {
-                    text: first.clone(),
-                },
-            );
+            shared.record(session.id, AgentEvent::User { text: first });
         }
-        let _ = input.send(AgentInput::Message(first));
+        let _ = input.send(AgentInput::Message(message));
         let generation = {
             let mut st = shared.state();
             st.next_generation += 1;
@@ -485,7 +489,11 @@ impl SessionManager {
             );
             generation
         };
-        tokio::spawn(pump(shared.clone(), session.clone(), generation, events));
+        let pump = pump(shared.clone(), session.clone(), generation, events);
+        tokio::spawn(async move {
+            pump.await;
+            drop(grant);
+        });
         Ok(())
     }
 }
@@ -562,6 +570,49 @@ impl Shared {
         };
         if let Err(e) = result {
             tracing::error!("failed to record usage: {e}");
+        }
+    }
+
+    /// Access to the project's notes for one run of `session`. Agents work
+    /// without it too, so a failure is only logged.
+    async fn grant(&self, session: &Session) -> Option<omni_memory::Grant> {
+        let task = self.store.get_task(session.task_id).ok()?;
+        let start = || omni_memory::Server::start(self.store.clone());
+        match self.memory.get_or_try_init(start).await {
+            Ok(server) => Some(server.grant(omni_memory::Scope {
+                project: task.project_id,
+                task: task.id,
+                provider: session.provider.clone(),
+                preset: Preset::of_session(session.options.permission_mode.as_deref()),
+            })),
+            Err(e) => {
+                tracing::error!("cannot start the memory server: {e}");
+                None
+            }
+        }
+    }
+
+    /// What the agent gets for `message`, the first one of a run. The log
+    /// keeps only the message itself.
+    fn with_notes(&self, session: &Session, tools: bool, message: &str) -> String {
+        if message.starts_with('/') {
+            return message.into(); // a command of the CLI
+        }
+        let notes = self
+            .store
+            .get_task(session.task_id)
+            .and_then(|t| Ok((self.store.project_policy(t.project_id)?, t)))
+            .and_then(|(policy, t)| Ok((policy, self.store.list_notes(t.project_id)?)));
+        match notes {
+            Ok((policy, notes)) => {
+                let preset = Preset::of_session(session.options.permission_mode.as_deref());
+                let save = policy.decide(preset, ApprovalKind::Memory, None);
+                omni_memory::briefing(&notes, tools && save != Decision::Deny, message)
+            }
+            Err(e) => {
+                tracing::error!("cannot read the notes: {e}");
+                message.into()
+            }
         }
     }
 

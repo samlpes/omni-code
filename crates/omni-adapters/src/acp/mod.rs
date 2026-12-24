@@ -64,11 +64,16 @@ impl AgentAdapter for AcpAdapter {
     async fn start(&self, spec: SessionSpec) -> Result<AgentSession, AdapterError> {
         let client = AcpClient::new(AcpConfig {
             cwd: spec.cwd.display().to_string(),
-            resume: spec.resume,
-            mode: spec.options.permission_mode.filter(|m| !m.is_empty()),
-            model: spec.model.filter(|m| !m.is_empty()),
+            resume: spec.resume.clone(),
+            mode: spec
+                .options
+                .permission_mode
+                .clone()
+                .filter(|m| !m.is_empty()),
+            model: spec.model.clone().filter(|m| !m.is_empty()),
             login_hint: self.login_hint.clone(),
+            tools: spec.tools.clone(),
         });
-        process::run(&self.binary, &self.args, &spec.cwd, client)
+        process::run(&self.binary, &self.args, &spec, client)
     }
 }

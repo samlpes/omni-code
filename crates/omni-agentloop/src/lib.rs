@@ -5,7 +5,8 @@
 
 pub mod api;
 pub mod history;
-pub mod tools;
+pub mod remote;
+mod tools;
 
 use async_trait::async_trait;
 use omni_adapters::{AdapterError, AgentAdapter, AgentInput, AgentSession, Detection, SessionSpec};
@@ -108,7 +109,13 @@ impl AgentAdapter for ApiAdapter {
             })?;
         let (events_tx, events_rx) = mpsc::channel(1024);
         let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let mut tools = tools::definitions();
+        let remote = match &spec.tools {
+            Some(server) => remote::Remote::connect(self.client.clone(), server, &mut tools).await,
+            None => None,
+        };
         let shared = Arc::new(Shared {
+            remote,
             base_url: self.endpoint.base_url.clone(),
             endpoint: self.endpoint.name.clone(),
             key: (self.keys)(&self.endpoint.name),
@@ -116,7 +123,7 @@ impl AgentAdapter for ApiAdapter {
             root: spec.cwd.clone(),
             client: self.client.clone(),
             events: events_tx,
-            tools: tools::definitions(),
+            tools,
             messages: Mutex::new(history::rebuild(&spec.history)),
             approvals: Mutex::default(),
             background: Default::default(),
@@ -138,6 +145,8 @@ struct Shared {
     client: reqwest::Client,
     events: mpsc::Sender<AgentEvent>,
     tools: Value,
+    /// The project's notes.
+    remote: Option<remote::Remote>,
     messages: Mutex<Vec<Value>>,
     /// Open approval requests, answered by `AgentInput::Approve`.
     approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
@@ -384,6 +393,11 @@ async fn run_call(shared: &Shared, call: &api::Call) -> String {
                 return msg;
             }
         }
+    }
+    if let Some(remote) = shared.remote.as_ref().filter(|r| r.has(&call.name)) {
+        let (output, is_error) = remote.call(&call.name, &args).await;
+        shared.emit(result(output.clone(), is_error)).await;
+        return output;
     }
     let out = tools::execute(&call.name, &args, &shared.root, &shared.background).await;
     if let Some(edit) = out.edit {

@@ -72,6 +72,16 @@ export function Permissions(props: { projectId: string; onError: (msg: string) =
         ))}
       </div>
       <label>
+        Agents may add notes to the project memory
+        <select
+          value={policy.overrides.memory === "deny" ? "deny" : ""}
+          onChange={(e) => override("memory", e.target.value)}
+        >
+          <option value="">Yes, without asking</option>
+          <option value="deny">Never</option>
+        </select>
+      </label>
+      <label>
         Commands that may run without asking, one per line
         <textarea
           rows={3}

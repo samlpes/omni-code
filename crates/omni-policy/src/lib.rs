@@ -65,7 +65,9 @@ impl Preset {
     fn decide(self, kind: ApprovalKind) -> Decision {
         use ApprovalKind::*;
         match (self, kind) {
-            (_, Read) | (Self::FullAuto, _) | (Self::AutoEdit, WriteInProject) => Decision::Allow,
+            (_, Read | Memory) | (Self::FullAuto, _) | (Self::AutoEdit, WriteInProject) => {
+                Decision::Allow
+            }
             (Self::ReadOnly, WriteInProject | WriteOutside | Shell | GitPush) => Decision::Deny,
             _ => Decision::Ask,
         }
@@ -164,6 +166,13 @@ mod tests {
             [Allow, Deny, Deny, Deny, Ask, Deny, Ask]
         );
         assert_eq!(row(Preset::FullAuto), [Allow; 7]);
+        // Notes are not project files; a project can still forbid them.
+        assert_eq!(p.decide(Preset::ReadOnly, Memory, None), Allow);
+        let p = ProjectPolicy {
+            overrides: [(Memory, Deny)].into(),
+            ..Default::default()
+        };
+        assert_eq!(p.decide(Preset::FullAuto, Memory, None), Deny);
     }
 
     #[test]

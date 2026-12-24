@@ -111,6 +111,19 @@ const MIGRATIONS: &[&str] = &[
         routing     TEXT NOT NULL
     );
     "#,
+    // 8: notes shared between a project's agents; no author means the user
+    r#"
+    CREATE TABLE notes (
+        id          TEXT PRIMARY KEY,
+        project_id  TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        kind        TEXT NOT NULL,
+        text        TEXT NOT NULL,
+        author      TEXT,
+        task_id     TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+        updated_at  TEXT NOT NULL
+    );
+    CREATE INDEX notes_project ON notes(project_id);
+    "#,
 ];
 
 pub fn run(conn: &mut Connection) -> rusqlite::Result<()> {

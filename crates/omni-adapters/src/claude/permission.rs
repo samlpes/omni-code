@@ -41,7 +41,8 @@ pub fn request(request_id: String, r: &Value, cwd: &Path) -> AgentEvent {
             ApprovalKind::Network,
             with(field("url").or_else(|| field("query"))),
         ),
-        _ => (ApprovalKind::Other, with(r["description"].as_str())),
+        _ => crate::own_tool(tool, input)
+            .unwrap_or_else(|| (ApprovalKind::Other, with(r["description"].as_str()))),
     };
     AgentEvent::ApprovalRequest {
         request_id,

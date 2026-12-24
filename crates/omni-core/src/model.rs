@@ -1,4 +1,4 @@
-use crate::{CoreError, ProjectId, ProviderId, SessionId, TaskId, Timestamp};
+use crate::{CoreError, NoteId, ProjectId, ProviderId, SessionId, TaskId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -128,6 +128,30 @@ macro_rules! str_enum {
     };
 }
 
+/// Something agents should know in later tasks of a project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    pub id: NoteId,
+    pub project_id: ProjectId,
+    pub kind: NoteKind,
+    pub text: String,
+    /// The agent that wrote it; `None` once the user wrote or edited it.
+    pub author: Option<ProviderId>,
+    /// The task it comes from, while that exists.
+    pub task_id: Option<TaskId>,
+    pub updated_at: Timestamp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteKind {
+    /// What was chosen, and why.
+    Decision,
+    /// How something is or works.
+    Fact,
+}
+
+str_enum!(NoteKind, "note kind", { Decision => "decision", Fact => "fact" });
 str_enum!(Isolation, "isolation", { InPlace => "in_place", Worktree => "worktree" });
 str_enum!(TaskStatus, "task status", {
     Draft => "draft", Running => "running", AwaitingReview => "awaiting_review",

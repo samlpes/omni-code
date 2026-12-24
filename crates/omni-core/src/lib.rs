@@ -9,9 +9,10 @@ mod model;
 mod provider;
 
 pub use event::{AgentEvent, ApprovalKind, QuotaWindow, TokenUsage};
-pub use ids::{ProjectId, SessionId, TaskId};
+pub use ids::{NoteId, ProjectId, SessionId, TaskId};
 pub use model::{
-    Endpoint, Isolation, Project, Session, SessionOptions, SessionStatus, Task, TaskStatus,
+    Endpoint, Isolation, Note, NoteKind, Project, Session, SessionOptions, SessionStatus, Task,
+    TaskStatus,
 };
 pub use provider::ProviderId;
 

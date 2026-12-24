@@ -107,7 +107,7 @@ export type AgentEvent =
   | { type: "error"; message: string }
   | { type: "exited"; code: number | null };
 
-export type ApprovalKind = "read" | "write_in_project" | "write_outside" | "shell" | "network" | "git_push" | "other";
+export type ApprovalKind = "read" | "write_in_project" | "write_outside" | "shell" | "network" | "git_push" | "memory" | "other";
 
 export type Preset = "ask" | "auto_edit" | "read_only" | "full_auto";
 export type Decision = "allow" | "ask" | "deny";
@@ -126,6 +126,7 @@ export const APPROVAL_LABEL: Record<ApprovalKind, string> = {
   shell: "Run command",
   network: "Use the internet",
   git_push: "Upload code (git push)",
+  memory: "Save to project memory",
   other: "Other action",
 };
 
@@ -196,6 +197,20 @@ export interface Routing {
   order: ProviderId[];
   on_limit: "ask" | "switch";
   rules: { words: string[]; provider: ProviderId }[];
+}
+
+export type NoteKind = "decision" | "fact";
+
+/** Something agents should know in later tasks. Mirrors omni_core::Note. */
+export interface Note {
+  id: string;
+  project_id: string;
+  kind: NoteKind;
+  text: string;
+  /** The agent that wrote it; null once the user wrote or edited it. */
+  author: ProviderId | null;
+  task_id: string | null;
+  updated_at: string;
 }
 
 /** An OpenAI-compatible API endpoint; its key lives in the OS keyring. */
@@ -276,6 +291,11 @@ export const api = {
   /** Continues the session's task with another provider, in a new session. */
   continueWith: (sessionId: string, provider: ProviderId, permissionMode: string) =>
     invoke<Session>("continue_with", { sessionId, provider, permissionMode }),
+
+  listNotes: (projectId: string) => invoke<Note[]>("list_notes", { projectId }),
+  addNote: (projectId: string, kind: NoteKind, text: string) => invoke<Note>("add_note", { projectId, kind, text }),
+  editNote: (id: string, kind: NoteKind, text: string) => invoke<void>("edit_note", { id, kind, text }),
+  deleteNote: (id: string) => invoke<void>("delete_note", { id }),
 
   listEndpoints: () => invoke<EndpointView[]>("list_endpoints"),
   /** apiKey: undefined keeps the stored key, "" deletes it. */

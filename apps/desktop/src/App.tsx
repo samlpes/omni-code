@@ -16,6 +16,7 @@ import {
   Task,
 } from "./api";
 import { Approvals } from "./Approvals";
+import { Memory } from "./Memory";
 import { Permissions } from "./Permissions";
 import { RoutingForm } from "./RoutingForm";
 import { Settings } from "./Settings";
@@ -227,7 +228,7 @@ function ProjectView(props: {
   const { project, endpoints, onError, onRemove, focus } = props;
   const [tasks, setTasks] = useState<Task[]>([]);
   const [selected, setSelected] = useState<string | null>(focus?.taskId ?? null);
-  const [panel, setPanel] = useState<"agents" | "permissions" | null>(null);
+  const [panel, setPanel] = useState<"agents" | "memory" | "permissions" | null>(null);
   const closePanel = () => setPanel(null);
   const [composing, setComposing] = useState(false);
 
@@ -262,6 +263,13 @@ function ProjectView(props: {
           </button>
           <button
             className="ghost"
+            onClick={() => setPanel((p) => (p === "memory" ? null : "memory"))}
+            title="Notes that all agents of this project share"
+          >
+            Memory
+          </button>
+          <button
+            className="ghost"
             onClick={() => setPanel((p) => (p === "permissions" ? null : "permissions"))}
             title="What agents may do without asking"
           >
@@ -275,6 +283,7 @@ function ProjectView(props: {
       {panel === "agents" && (
         <RoutingForm projectId={project.id} endpoints={endpoints} onError={onError} onClose={closePanel} />
       )}
+      {panel === "memory" && <Memory projectId={project.id} tasks={tasks} onError={onError} onClose={closePanel} />}
       {panel === "permissions" && <Permissions projectId={project.id} onError={onError} onClose={closePanel} />}
 
       <div className="project-body">

@@ -7,8 +7,8 @@
 //! at a time, with `session/update` notifications streaming in between.
 //! Reference streams live in `fixtures/streams/acp/`.
 
-use crate::AgentInput;
 use crate::process::{Out, Protocol};
+use crate::{AgentInput, TOOL_SERVER, ToolServer};
 use omni_core::{AgentEvent, ApprovalKind, TokenUsage};
 use omni_policy::{Preset, read_kind, write_kind};
 use serde_json::{Value, json};
@@ -27,6 +27,7 @@ pub struct AcpConfig {
     pub model: Option<String>,
     /// Appended to authentication errors: how to log the CLI in.
     pub login_hint: String,
+    pub tools: Option<ToolServer>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,6 +71,8 @@ pub struct AcpClient {
     failed: bool,
     setup_pending: usize,
     load_supported: bool,
+    /// The agent can use MCP servers over HTTP.
+    http_tools: bool,
     /// Suppresses the history replay `session/load` streams.
     loading: bool,
     queue: VecDeque<String>,
@@ -110,8 +113,20 @@ impl AcpClient {
         self.request(
             Req::New,
             "session/new",
-            json!({"cwd": cwd, "mcpServers": []}),
+            json!({"cwd": cwd, "mcpServers": self.tool_servers()}),
         )
+    }
+
+    fn tool_servers(&self) -> Value {
+        match &self.cfg.tools {
+            Some(t) if self.http_tools => json!([{
+                "type": "http",
+                "name": TOOL_SERVER,
+                "url": t.url,
+                "headers": [{"name": "Authorization", "value": format!("Bearer {}", t.token)}],
+            }]),
+            _ => json!([]),
+        }
     }
 
     /// Sends the next queued message if the agent is idle.
@@ -153,14 +168,17 @@ impl AcpClient {
                         .pointer("/agentCapabilities/loadSession")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    self.http_tools =
+                        r.pointer("/agentCapabilities/mcpCapabilities/http") == Some(&json!(true));
                     match self.cfg.resume.clone() {
                         Some(id) if self.load_supported => {
                             self.loading = true;
                             let cwd = self.cfg.cwd.clone();
+                            let servers = self.tool_servers();
                             out.push(self.request(
                                 Req::Load,
                                 "session/load",
-                                json!({"sessionId": id, "cwd": cwd, "mcpServers": []}),
+                                json!({"sessionId": id, "cwd": cwd, "mcpServers": servers}),
                             ));
                         }
                         Some(_) => {
@@ -472,7 +490,16 @@ impl AcpClient {
         if !tool.emitted {
             out.push(emit_call(&call_id, tool));
         }
-        let kind = approval_kind(&tool.kind, &tool.locations, &self.cfg.cwd);
+        let mut kind = approval_kind(&tool.kind, &tool.locations, &self.cfg.cwd);
+        // Only an otherwise unknown action can be one of our tools: titles
+        // of commands, for example, may contain anything.
+        let input = tool.input.as_ref().or(tool.preview.as_ref());
+        let own = (kind == ApprovalKind::Other)
+            .then(|| crate::own_tool(&tool.name, input.unwrap_or(&Value::Null)))
+            .flatten();
+        if let Some((k, _)) = own {
+            kind = k;
+        }
         let title = tc["title"].as_str().unwrap_or(&tool.name);
         let command = (kind == ApprovalKind::Shell)
             .then(|| {
@@ -483,7 +510,9 @@ impl AcpClient {
                     .or_else(|| text?.as_str().map(String::from))
             })
             .flatten();
-        let summary = if let Some(c) = &command {
+        let summary = if let Some((_, s)) = own {
+            s
+        } else if let Some(c) = &command {
             format!("Run: {c}")
         } else if tool.locations.is_empty() {
             title.to_string()
@@ -1192,6 +1221,60 @@ mod tests {
         );
         assert_eq!(writes[2]["params"]["modeId"], "yolo");
         assert_eq!(writes[4]["params"]["sessionId"], "s1");
+    }
+
+    #[test]
+    fn offers_our_tools_to_agents_that_support_http() {
+        let set_up = |capabilities: &str, resume: Option<&str>| {
+            let mut c = AcpClient::new(AcpConfig {
+                resume: resume.map(String::from),
+                tools: Some(ToolServer {
+                    url: "http://127.0.0.1:1/mcp".into(),
+                    token: "t".into(),
+                }),
+                ..cfg()
+            });
+            c.start();
+            let r = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":{{"agentCapabilities":{capabilities}}}}}"#
+            );
+            match c.on_line(&r).remove(0) {
+                Out::Write(w) => serde_json::from_str::<Value>(&w).unwrap(),
+                o => panic!("{o:?}"),
+            }
+        };
+        let http = r#"{"loadSession":true,"mcpCapabilities":{"http":true}}"#;
+        for resume in [None, Some("old")] {
+            let sent = set_up(http, resume);
+            let server = &sent["params"]["mcpServers"][0];
+            assert_eq!(server["name"], "omni-code");
+            assert_eq!(server["headers"][0]["value"], "Bearer t");
+        }
+        assert_eq!(set_up("{}", None)["params"]["mcpServers"], json!([]));
+    }
+
+    #[test]
+    fn recognizes_requests_for_our_tools() {
+        let ask = |title: &str, kind: &str| {
+            let mut c = AcpClient::new(cfg());
+            let r = json!({"jsonrpc": "2.0", "id": 1, "method": "session/request_permission", "params": {
+                "options": [], "toolCall": {"toolCallId": "t", "title": title, "kind": kind,
+                    "rawInput": {"text": "Uses tabs"}}}});
+            match c.on_line(&r.to_string()).pop() {
+                Some(Out::Event(AgentEvent::ApprovalRequest { kind, summary, .. })) => {
+                    (kind, summary)
+                }
+                o => panic!("{o:?}"),
+            }
+        };
+        let save = "mcp__omni-code__memory_save";
+        let expected = (ApprovalKind::Memory, "Save a note: Uses tabs".to_string());
+        assert_eq!(ask(save, "other"), expected);
+        assert_eq!(ask(save, "execute").0, ApprovalKind::Shell);
+        assert_eq!(
+            ask("Run mcp__omni-code__memory_save", "other").0,
+            ApprovalKind::Other
+        );
     }
 
     #[test]

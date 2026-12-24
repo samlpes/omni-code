@@ -19,10 +19,14 @@ export interface Project {
   created_at: string;
 }
 
+/** race: subtasks are attempts to choose from. lead: its agent proposes subtasks. */
+export type TaskKind = "single" | "race" | "lead";
+
 export interface Task {
   id: string;
   project_id: string;
   parent_id: string | null;
+  kind: TaskKind;
   title: string;
   prompt: string;
   provider: ProviderId | null;
@@ -63,6 +67,19 @@ export interface NewTask {
   prompt: string;
   provider: ProviderId | null;
   isolation: Isolation;
+  lead: boolean;
+}
+
+/** What became of one attempt or subtask. Mirrors omni_orchestrator::SubtaskReport. */
+export interface SubtaskReport {
+  task: Task;
+  provider: ProviderId | null;
+  /** Its last turn ended normally. */
+  finished: boolean;
+  summary: string | null;
+  files: string[];
+  added: number;
+  removed: number;
 }
 
 export type SessionStatus = "starting" | "active" | "finished" | "errored";
@@ -248,6 +265,17 @@ export const api = {
   discardWorktree: (taskId: string) => invoke<void>("discard_worktree", { taskId }),
   cleanUpWorktree: (taskId: string) => invoke<void>("clean_up_worktree", { taskId }),
 
+  /** Creates the task and starts every agent at once. */
+  startRace: (projectId: string, title: string, prompt: string, providers: ProviderId[], permissionMode: string) =>
+    invoke<Task>("start_race", { projectId, title, prompt, providers, permissionMode }),
+  subtaskReports: (taskId: string) => invoke<SubtaskReport[]>("subtask_reports", { taskId }),
+  /** Has an agent compare the attempts; it can only read. */
+  judgeRace: (taskId: string, provider: ProviderId) => invoke<Session>("judge_race", { taskId, provider }),
+  startSubtasks: (leadId: string, subtasks: { id: string; provider: ProviderId | null }[], permissionMode: string) =>
+    invoke<void>("start_subtasks", { leadId, subtasks, permissionMode }),
+  handInSubtasks: (leadId: string) => invoke<void>("hand_in_subtasks", { leadId }),
+  removeSubtask: (id: string) => invoke<void>("remove_subtask", { id }),
+
   detectProviders: () => invoke<Detection[]>("detect_providers"),
   listSessions: (taskId: string) => invoke<Session[]>("list_sessions", { taskId }),
   startSession: (o: StartOptions) =>
@@ -428,6 +456,13 @@ export function providerChoices(endpoints: Endpoint[]): ProviderId[] {
 
 /** The start of the message a taking-over agent gets. Mirrors omni-orchestrator's handoff.rs. */
 export const HANDOFF_START = "You are taking over this task from another AI agent";
+
+/** Long messages written by Omni-Code: how they start, and what the chat shows instead. Mirrors team.rs. */
+export const FOLDED: [string, string][] = [
+  [HANDOFF_START, "Took over from another agent (summary it was given)"],
+  ["Your subtasks have ended. Results:", "Results of the subtasks (sent by Omni-Code)"],
+  ["Compare these attempts at the same task", "The attempts to compare (sent by Omni-Code)"],
+];
 
 export function fmtTokens(n: number): string {
   return n >= 1_000_000 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);

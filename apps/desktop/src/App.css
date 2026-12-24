@@ -237,3 +237,18 @@ input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); }
 .note-foot { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
 .note-foot span { flex: 1; }
 .note-form { display: flex; flex-direction: column; gap: 8px; }
+
+/* ---- M6: several agents ---- */
+.tasks li.subtask { margin-left: 18px; }
+.task-form [hidden] { display: none; }
+.racers { display: flex; flex-direction: column; gap: 4px; }
+.racers .check { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.racers input { width: auto; }
+.tab .count { background: var(--warn); color: #1b1707; border-radius: 9px; padding: 1px 7px; margin-left: 6px; font-size: 12px; font-weight: 600; }
+.team { overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+.team > * { flex: none; }
+.team-item { margin: 0; display: flex; flex-direction: column; gap: 10px; }
+.team-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.team-summary { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow-y: auto; }
+.team-proposal { border-top: 1px solid var(--border); padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.team summary { cursor: pointer; }

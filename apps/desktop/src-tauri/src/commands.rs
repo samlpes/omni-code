@@ -1,7 +1,7 @@
 //! Tauri commands: thin wrappers that validate input and call the engine.
 
 use crate::AppState;
-use omni_core::{Isolation, Project, ProjectId, ProviderId, Task};
+use omni_core::{Isolation, Project, ProjectId, ProviderId, Task, TaskKind};
 use omni_policy::ProjectPolicy;
 use serde::{Serialize, Serializer};
 use std::path::PathBuf;
@@ -103,6 +103,9 @@ pub struct NewTask {
     provider: Option<ProviderId>,
     #[serde(default)]
     isolation: Isolation,
+    /// Give the task to a lead agent, which may propose subtasks.
+    #[serde(default)]
+    lead: bool,
 }
 
 #[tauri::command]
@@ -111,11 +114,18 @@ pub fn create_task(state: State<'_, AppState>, task: NewTask) -> CmdResult<Task>
     if title.is_empty() {
         return Err(CmdError::Invalid("title is required".into()));
     }
-    Ok(state.store().create_task(
-        task.project_id,
+    let (kind, isolation) = if task.lead {
+        (TaskKind::Lead, Isolation::Worktree) // where subtasks are combined
+    } else {
+        (TaskKind::Single, task.isolation)
+    };
+    Ok(state.store().add_task(omni_store::NewTask {
+        project_id: task.project_id,
+        parent_id: None,
+        kind,
         title,
-        task.prompt.trim(),
-        task.provider,
-        task.isolation,
-    )?)
+        prompt: task.prompt.trim(),
+        provider: task.provider,
+        isolation,
+    })?)
 }

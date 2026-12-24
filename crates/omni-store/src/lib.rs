@@ -11,7 +11,7 @@ mod usage;
 use chrono::{DateTime, Utc};
 use omni_core::{
     AgentEvent, CoreError, Endpoint, Isolation, Project, ProjectId, ProviderId, Session, SessionId,
-    SessionOptions, SessionStatus, Task, TaskId, TaskStatus, Timestamp, now,
+    SessionOptions, SessionStatus, Task, TaskId, TaskKind, TaskStatus, Timestamp, now,
 };
 use omni_policy::ProjectPolicy;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -37,6 +37,17 @@ pub enum StoreError {
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// What [`Store::add_task`] needs.
+pub struct NewTask<'a> {
+    pub project_id: ProjectId,
+    pub parent_id: Option<TaskId>,
+    pub kind: TaskKind,
+    pub title: &'a str,
+    pub prompt: &'a str,
+    pub provider: Option<ProviderId>,
+    pub isolation: Isolation,
+}
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -175,15 +186,28 @@ impl Store {
         provider: Option<ProviderId>,
         isolation: Isolation,
     ) -> Result<Task> {
+        self.add_task(NewTask {
+            project_id,
+            parent_id: None,
+            kind: TaskKind::Single,
+            title,
+            prompt,
+            provider,
+            isolation,
+        })
+    }
+
+    pub fn add_task(&self, new: NewTask) -> Result<Task> {
         let at = now();
         let t = Task {
             id: TaskId::new(),
-            project_id,
-            parent_id: None,
-            title: title.into(),
-            prompt: prompt.into(),
-            provider,
-            isolation,
+            project_id: new.project_id,
+            parent_id: new.parent_id,
+            kind: new.kind,
+            title: new.title.into(),
+            prompt: new.prompt.into(),
+            provider: new.provider,
+            isolation: new.isolation,
             status: TaskStatus::Draft,
             base_commit: None,
             target_branch: None,
@@ -191,11 +215,13 @@ impl Store {
             updated_at: at,
         };
         self.conn().execute(
-            "INSERT INTO tasks (id, project_id, parent_id, title, prompt, provider, isolation, status, created_at, updated_at)
-             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            "INSERT INTO tasks (id, project_id, parent_id, kind, title, prompt, provider, isolation, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
             params![
                 t.id.to_string(),
                 t.project_id.to_string(),
+                t.parent_id.map(|p| p.to_string()),
+                t.kind.as_str(),
                 t.title,
                 t.prompt,
                 t.provider.as_ref().map(|p| p.to_string()),
@@ -207,12 +233,46 @@ impl Store {
         Ok(t)
     }
 
+    /// The subtasks of a race or lead task, oldest first.
+    pub fn list_subtasks(&self, parent: TaskId) -> Result<Vec<Task>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_COLS} FROM tasks WHERE parent_id = ?1 ORDER BY created_at, id"
+        ))?;
+        let rows = stmt.query_map([parent.to_string()], |r| Ok(raw(r, 13)))?;
+        rows.map(|r| task_from(r?)).collect()
+    }
+
+    pub fn set_task_provider(&self, id: TaskId, provider: Option<&ProviderId>) -> Result<()> {
+        self.conn().execute(
+            "UPDATE tasks SET provider = ?2 WHERE id = ?1",
+            params![id.to_string(), provider.map(ToString::to_string)],
+        )?;
+        Ok(())
+    }
+
+    /// Removes a task on which no agent has worked yet.
+    pub fn delete_unstarted_task(&self, id: TaskId) -> Result<()> {
+        let n = self.conn().execute(
+            "DELETE FROM tasks WHERE id = ?1 AND status = 'draft'
+             AND NOT EXISTS (SELECT 1 FROM sessions WHERE task_id = ?1)
+             AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = ?1)",
+            [id.to_string()],
+        )?;
+        if n == 0 {
+            return Err(StoreError::Invalid(
+                "Only a task that was never started can be removed".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn list_tasks(&self, project_id: ProjectId) -> Result<Vec<Task>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {TASK_COLS} FROM tasks WHERE project_id = ?1 ORDER BY created_at DESC"
         ))?;
-        let rows = stmt.query_map([project_id.to_string()], |r| Ok(raw(r, 12)))?;
+        let rows = stmt.query_map([project_id.to_string()], |r| Ok(raw(r, 13)))?;
         rows.map(|r| task_from(r?)).collect()
     }
 
@@ -222,7 +282,7 @@ impl Store {
             .query_row(
                 &format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"),
                 [id.to_string()],
-                |r| Ok(raw(r, 12)),
+                |r| Ok(raw(r, 13)),
             )
             .optional()?
             .ok_or_else(|| StoreError::NotFound(format!("task {id}")))?;
@@ -477,7 +537,7 @@ fn endpoint_from(r: RawRow) -> Result<Endpoint> {
     })
 }
 
-const TASK_COLS: &str = "id, project_id, parent_id, title, prompt, provider, isolation, status, created_at, updated_at, base_commit, target_branch";
+const TASK_COLS: &str = "id, project_id, parent_id, title, prompt, provider, isolation, status, created_at, updated_at, base_commit, target_branch, kind";
 const SESSION_COLS: &str =
     "id, task_id, provider, model, options, cwd, status, started_at, ended_at";
 
@@ -542,6 +602,7 @@ fn task_from(r: RawRow) -> Result<Task> {
         updated_at: parse_ts(req(&r, 9)?)?,
         base_commit: r[10].clone(),
         target_branch: r[11].clone(),
+        kind: req(&r, 12)?.parse()?,
     })
 }
 

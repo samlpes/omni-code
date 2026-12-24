@@ -12,7 +12,7 @@ pub use event::{AgentEvent, ApprovalKind, QuotaWindow, TokenUsage};
 pub use ids::{NoteId, ProjectId, SessionId, TaskId};
 pub use model::{
     Endpoint, Isolation, Note, NoteKind, Project, Session, SessionOptions, SessionStatus, Task,
-    TaskStatus,
+    TaskKind, TaskStatus,
 };
 pub use provider::ProviderId;
 

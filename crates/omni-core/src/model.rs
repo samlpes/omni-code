@@ -33,11 +33,24 @@ pub enum TaskStatus {
     Cancelled,
 }
 
+/// How a task is worked on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    #[default]
+    Single,
+    /// Its subtasks are attempts at the same work; the user keeps one.
+    Race,
+    /// Its agent proposes subtasks, whose work is merged into its worktree.
+    Lead,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Task {
     pub id: TaskId,
     pub project_id: ProjectId,
     pub parent_id: Option<TaskId>,
+    pub kind: TaskKind,
     pub title: String,
     pub prompt: String,
     pub provider: Option<ProviderId>,
@@ -151,6 +164,7 @@ pub enum NoteKind {
     Fact,
 }
 
+str_enum!(TaskKind, "task kind", { Single => "single", Race => "race", Lead => "lead" });
 str_enum!(NoteKind, "note kind", { Decision => "decision", Fact => "fact" });
 str_enum!(Isolation, "isolation", { InPlace => "in_place", Worktree => "worktree" });
 str_enum!(TaskStatus, "task status", {

@@ -16,15 +16,21 @@ import {
 } from "./api";
 import { Chat } from "./Chat";
 import { Review } from "./Review";
+import { Compare, Subtasks } from "./Team";
 import { addTerm, closeTerm, useTerms } from "./terminals";
 // xterm.js is large; load it only when a terminal is opened.
 const TerminalPane = lazy(() => import("./Terminal").then((m) => ({ default: m.TerminalPane })));
 
-type Tab = { kind: "session"; id: string } | { kind: "term"; key: string } | { kind: "review" } | { kind: "launcher" };
+type Tab = { kind: "session"; id: string } | { kind: "term"; key: string } | { kind: "review" } | { kind: "team" } | { kind: "launcher" };
 
 /** A task: its sessions and terminals (one tab each), a launcher, and the active pane. */
 export function TaskView(props: {
   task: Task;
+  /** Attempts or subtasks of this task. */
+  subtasks: Task[];
+  /** Tasks whose agent is paused until the user answers. */
+  waiting: string[];
+  onOpenTask: (id: string) => void;
   cwd: string;
   endpoints: Endpoint[];
   onError: (msg: string) => void;
@@ -32,10 +38,10 @@ export function TaskView(props: {
   /** A session to show, e.g. opened from the approvals inbox. */
   focus: string | null;
 }) {
-  const { task, cwd, endpoints, onError, onTaskChanged, focus } = props;
+  const { task, subtasks, waiting, onOpenTask, cwd, endpoints, onError, onTaskChanged, focus } = props;
   const [sessions, setSessions] = useState<Session[]>([]);
   const terms = useTerms(task.id);
-  const [tab, setTab] = useState<Tab>({ kind: "launcher" });
+  const [tab, setTab] = useState<Tab>({ kind: task.kind === "race" ? "team" : "launcher" });
 
   const refresh = useCallback(
     async (select?: string) => {
@@ -81,6 +87,7 @@ export function TaskView(props: {
     setTab((cur) => (cur.kind === "term" && cur.key === key ? { kind: "launcher" } : cur));
   };
 
+  const proposals = subtasks.filter((t) => t.status === "draft").length;
   const activeTerm = tab.kind === "term" ? terms.find((t) => t.key === tab.key) : undefined;
 
   return (
@@ -124,13 +131,19 @@ export function TaskView(props: {
             Changes
           </button>
         )}
-        <button
+        {task.kind !== "single" && (
+          <button className={`tab ${tab.kind === "team" ? "active" : ""}`} onClick={() => setTab({ kind: "team" })}>
+            {task.kind === "race" ? "Attempts" : "Team"}
+            {task.kind === "lead" && proposals > 0 && <span className="count">{proposals}</span>}
+          </button>
+        )}
+        {task.kind !== "race" && <button
           className={`tab add ${tab.kind === "launcher" ? "active" : ""}`}
           onClick={() => setTab({ kind: "launcher" })}
           title="New session or terminal"
         >
           +
-        </button>
+        </button>}
       </div>
 
       {activeTerm && (
@@ -170,6 +183,29 @@ export function TaskView(props: {
           }}
         />
       )}
+      {tab.kind === "team" &&
+        (task.kind === "race" ? (
+          <Compare
+            task={task}
+            subtasks={subtasks}
+            waiting={waiting}
+            endpoints={endpoints}
+            onError={onError}
+            onChanged={onTaskChanged}
+            onOpen={onOpenTask}
+            onSession={(id) => refresh(id)}
+          />
+        ) : (
+          <Subtasks
+            task={task}
+            subtasks={subtasks}
+            waiting={waiting}
+            endpoints={endpoints}
+            onError={onError}
+            onChanged={onTaskChanged}
+            onOpen={onOpenTask}
+          />
+        ))}
       {tab.kind === "review" && (
         <Review
           task={task}

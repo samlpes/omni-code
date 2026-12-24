@@ -8,14 +8,15 @@
 
 use omni_adapters::{AgentAdapter, AgentInput, AgentSession, Detection, SessionSpec, ToolServer};
 use omni_core::{
-    AgentEvent, ApprovalKind, Isolation, Project, ProjectId, ProviderId, Session, SessionId,
-    SessionOptions, SessionStatus, Task, TaskId, TaskStatus,
+    AgentEvent, ApprovalKind, Isolation, ProjectId, ProviderId, Session, SessionId, SessionOptions,
+    SessionStatus, Task, TaskId, TaskKind, TaskStatus,
 };
 use omni_policy::{Decision, Preset};
 use omni_store::{Store, StoreError};
 use omni_usage::Limit;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -72,6 +73,10 @@ pub(crate) struct Shared {
     workspace: omni_workspace::Workspace,
     /// Started with the first agent.
     memory: tokio::sync::OnceCell<omni_memory::Server>,
+    /// Held while subtasks are started, combined or removed.
+    pub(crate) teams: tokio::sync::Mutex<()>,
+    /// Leads that have not been told about ended subtasks.
+    waiting: Mutex<HashSet<TaskId>>,
     state: Mutex<State>,
     /// Every open request, oldest first.
     approvals: watch::Sender<Vec<PendingApproval>>,
@@ -136,6 +141,8 @@ impl SessionManager {
                 usable: Mutex::default(),
                 workspace: Default::default(),
                 memory: Default::default(),
+                teams: Default::default(),
+                waiting: Default::default(),
                 state: Mutex::default(),
                 approvals: watch::Sender::default(),
             }),
@@ -181,6 +188,15 @@ impl SessionManager {
 
     /// Creates a session for a task and starts the agent with the task prompt.
     pub async fn start(&self, req: StartRequest) -> Result<Session> {
+        self.start_with(req, None).await
+    }
+
+    /// `prompt` replaces the task's own.
+    pub(crate) async fn start_with(
+        &self,
+        req: StartRequest,
+        prompt: Option<String>,
+    ) -> Result<Session> {
         let store = &self.shared.store;
         let task = store.get_task(req.task_id)?;
         let provider = match req.provider.or(task.provider.clone()) {
@@ -191,21 +207,19 @@ impl SessionManager {
             }
         };
         self.adapter(&provider)?; // fail before creating a session row
-        let project = store.get_project(task.project_id)?;
-        check_open(&task, &project)?;
-        let prompt = if task.prompt.trim().is_empty() {
+        let home = self.home(&task)?;
+        check_open(&task, &home)?;
+        let prompt = if let Some(p) = prompt {
+            p
+        } else if task.prompt.trim().is_empty() {
             task.title.clone()
         } else {
             task.prompt.clone()
         };
         let cwd = match task.isolation {
-            Isolation::InPlace => project.root,
+            Isolation::InPlace => home,
             Isolation::Worktree => {
-                let prepared = self
-                    .shared
-                    .workspace
-                    .prepare(&project.root, task.id)
-                    .await?;
+                let prepared = self.shared.workspace.prepare(&home, task.id).await?;
                 if let (Some(base), Some(target)) = (prepared.base_commit, prepared.target_branch) {
                     store.set_task_worktree_origin(task.id, &base, &target)?;
                 }
@@ -226,7 +240,7 @@ impl SessionManager {
         let _sending = stream.sending.lock().await;
         let session = self.shared.store.get_session(id)?;
         let task = self.shared.store.get_task(session.task_id)?;
-        check_open(&task, &self.shared.store.get_project(task.project_id)?)?;
+        check_open(&task, &self.home(&task)?)?;
         if self.is_live(id) {
             self.shared
                 .record(id, AgentEvent::User { text: text.clone() });
@@ -268,7 +282,7 @@ impl SessionManager {
         let store = &self.shared.store;
         let old = store.get_session(id)?;
         let task = store.get_task(old.task_id)?;
-        check_open(&task, &store.get_project(task.project_id)?)?;
+        check_open(&task, &self.home(&task)?)?;
         self.adapter(&provider)?;
         let mut events: Vec<_> = store.list_events(id)?.into_iter().map(|(_, e)| e).collect();
         let last = events
@@ -500,9 +514,9 @@ impl SessionManager {
 
 /// A worktree task ends when its worktree is removed: the stored base commit
 /// is write-once and would not match a newly created one.
-fn check_open(task: &Task, project: &Project) -> Result<()> {
+fn check_open(task: &Task, home: &Path) -> Result<()> {
     let removed = || {
-        let worktrees = project.root.join(".omni").join("worktrees");
+        let worktrees = home.join(".omni").join("worktrees");
         task.base_commit.is_some() && !worktrees.join(task.id.to_string()).exists()
     };
     if task.status == TaskStatus::Cancelled || removed() {
@@ -516,6 +530,16 @@ fn check_open(task: &Task, project: &Project) -> Result<()> {
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether an agent of `task` is in the middle of a turn.
+    pub(crate) fn is_busy(&self, task: TaskId) -> bool {
+        let st = self.state();
+        st.live.values().any(|l| l.task_id == task && l.busy)
+    }
+
+    pub(crate) fn waiting(&self) -> MutexGuard<'_, HashSet<TaskId>> {
+        self.waiting.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub(crate) fn adapters(&self) -> MutexGuard<'_, HashMap<ProviderId, Arc<dyn AgentAdapter>>> {
@@ -584,6 +608,7 @@ impl Shared {
                 task: task.id,
                 provider: session.provider.clone(),
                 preset: Preset::of_session(session.options.permission_mode.as_deref()),
+                lead: task.kind == TaskKind::Lead,
             })),
             Err(e) => {
                 tracing::error!("cannot start the memory server: {e}");
@@ -602,12 +627,23 @@ impl Shared {
             .store
             .get_task(session.task_id)
             .and_then(|t| Ok((self.store.project_policy(t.project_id)?, t)))
-            .and_then(|(policy, t)| Ok((policy, self.store.list_notes(t.project_id)?)));
+            .and_then(|(policy, t)| Ok((policy, self.store.list_notes(t.project_id)?, t)));
         match notes {
-            Ok((policy, notes)) => {
+            Ok((policy, notes, task)) => {
+                let role = if tools && task.kind == TaskKind::Lead {
+                    let mut agents = self
+                        .store
+                        .routing(task.project_id)
+                        .unwrap_or_default()
+                        .order;
+                    agents.retain(|p| self.usable().get(p) != Some(&false));
+                    crate::team::lead_role(&agents)
+                } else {
+                    String::new()
+                };
                 let preset = Preset::of_session(session.options.permission_mode.as_deref());
                 let save = policy.decide(preset, ApprovalKind::Memory, None);
-                omni_memory::briefing(&notes, tools && save != Decision::Deny, message)
+                omni_memory::briefing(&notes, tools && save != Decision::Deny, &role, message)
             }
             Err(e) => {
                 tracing::error!("cannot read the notes: {e}");
@@ -786,7 +822,8 @@ async fn pump(
             _ => {}
         }
         let exited = matches!(ev, AgentEvent::Exited { .. });
-        let turn_over = exited || matches!(ev, AgentEvent::Done { .. });
+        let done = matches!(ev, AgentEvent::Done { .. });
+        let turn_over = exited || done;
         shared.record(session_id, ev);
         if let Some(answer) = answer {
             let st = shared.state();
@@ -801,6 +838,9 @@ async fn pump(
             if !stopping {
                 tokio::spawn(crate::routing::switch(shared.clone(), session.clone()));
             }
+        }
+        if done {
+            tokio::spawn(crate::team::turn_ended(shared.clone(), task_id));
         }
         if exited {
             break;
@@ -840,6 +880,10 @@ async fn pump(
         shared.set_task_status(task_id, TaskStatus::Failed);
     } else if running {
         shared.set_task_status(task_id, TaskStatus::AwaitingReview);
+    }
+    if !clean || running {
+        // It ended in the middle of a turn.
+        tokio::spawn(crate::team::turn_ended(shared.clone(), task_id));
     }
 }
 

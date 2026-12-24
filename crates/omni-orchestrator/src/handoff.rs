@@ -100,7 +100,7 @@ fn talk(events: &[AgentEvent], prompt: &str, title: &str) -> String {
     Vec::from(entries).join("\n").trim().to_owned()
 }
 
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_owned();
     }
@@ -124,6 +124,7 @@ mod tests {
             id: TaskId::new(),
             project_id: ProjectId::new(),
             parent_id: None,
+            kind: Default::default(),
             title: "Greeting".into(),
             prompt: "Add a greeting".into(),
             provider: None,

@@ -283,6 +283,14 @@ impl Workspace {
                 "The task worktree has uncommitted changes".into(),
             ));
         }
+        // Git would delete worktrees inside this one without a word.
+        let inner = path.join(".omni").join("worktrees");
+        if std::fs::read_dir(inner).is_ok_and(|mut d| d.next().is_some()) {
+            return Err(WorkspaceError::Invalid(
+                "Subtasks of this task still have separate copies. Combine or discard them first"
+                    .into(),
+            ));
+        }
         remove_worktree(&repo, &path, false).await?;
         // Checked against the target above; `-d` would compare with whatever
         // branch the main project happens to be on.

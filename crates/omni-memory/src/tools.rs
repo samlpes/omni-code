@@ -2,9 +2,11 @@
 //! asking comes from the [`Scope`] of the connection's token.
 
 use crate::search;
-use omni_core::{ApprovalKind, NoteKind, ProjectId, ProviderId, TaskId};
+use omni_core::{
+    ApprovalKind, Isolation, NoteKind, ProjectId, ProviderId, TaskId, TaskKind, TaskStatus,
+};
 use omni_policy::{Decision, Preset};
-use omni_store::{Store, StoreError};
+use omni_store::{NewTask, Store, StoreError};
 use serde_json::{Value, json};
 
 const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -16,7 +18,12 @@ pub struct Scope {
     pub task: TaskId,
     pub provider: ProviderId,
     pub preset: Preset,
+    /// May propose subtasks of its task.
+    pub lead: bool,
 }
+
+/// Proposals that may wait for the user at once, and subtasks at work at once.
+pub const MAX_SUBTASKS: usize = 4;
 
 /// The answer to `msg`, or `None` if it needs none (a notification).
 pub fn handle(store: &Store, scope: &Scope, msg: &Value) -> Option<Value> {
@@ -32,12 +39,14 @@ pub fn handle(store: &Store, scope: &Scope, msg: &Value) -> Option<Value> {
             }))
         }
         Some("ping") => Ok(json!({})),
-        Some("tools/list") => Ok(json!({"tools": definitions()})),
+        Some("tools/list") => Ok(json!({"tools": definitions(scope.lead)})),
         Some("tools/call") => {
             let args = &msg["params"]["arguments"];
             match msg.pointer("/params/name").and_then(Value::as_str) {
                 Some("memory_search") => Ok(outcome(find(store, scope, args))),
                 Some("memory_save") => Ok(outcome(save(store, scope, args))),
+                Some("subtask_propose") if scope.lead => Ok(outcome(propose(store, scope, args))),
+                Some("subtask_list") if scope.lead => Ok(outcome(subtasks(store, scope))),
                 _ => Err((-32602, "Unknown tool")),
             }
         }
@@ -51,8 +60,8 @@ pub fn handle(store: &Store, scope: &Scope, msg: &Value) -> Option<Value> {
     })
 }
 
-fn definitions() -> Value {
-    json!([
+fn definitions(lead: bool) -> Value {
+    let mut tools = json!([
         {
             "name": "memory_search",
             "description": "Search the notes shared by the agents of this project: decisions and \
@@ -73,7 +82,99 @@ fn definitions() -> Value {
             }, "required": ["kind", "text"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
         },
-    ])
+    ]);
+    if lead {
+        let lead_tools = json!([
+            {
+                "name": "subtask_propose",
+                "description": "Propose a subtask for another agent. It starts only if the user \
+                    agrees. The agent works in its own copy of your current files and knows \
+                    nothing but the prompt.",
+                "inputSchema": {"type": "object", "properties": {
+                    "title": {"type": "string", "description": "A few words"},
+                    "prompt": {"type": "string", "description": "Complete instructions: goal, context, files to touch, how to check the result"},
+                    "agent": {"type": "string", "description": "Optional: one of the agents you were told about. The user may change it"},
+                }, "required": ["title", "prompt"]},
+                "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
+            },
+            {
+                "name": "subtask_list",
+                "description": "List your subtasks and their status. Do not poll it: you get a message with the results.",
+                "inputSchema": {"type": "object", "properties": {}},
+                "annotations": {"readOnlyHint": true, "openWorldHint": false},
+            },
+        ]);
+        if let (Value::Array(all), Value::Array(more)) = (&mut tools, lead_tools) {
+            all.extend(more);
+        }
+    }
+    tools
+}
+
+/// Only records the proposal; starting it is up to the user.
+fn propose(store: &Store, scope: &Scope, args: &Value) -> Result<String, String> {
+    let field = |k: &str| args[k].as_str().map(str::trim).filter(|v| !v.is_empty());
+    let title = field("title").ok_or("title is required")?;
+    let prompt = field("prompt").ok_or("prompt is required")?;
+    if title.chars().count() > 120 || prompt.chars().count() > 20_000 {
+        return Err("The title or the prompt is too long".into());
+    }
+    let provider = match field("agent") {
+        None => None,
+        Some(name) => {
+            let order = store.routing(scope.project).map_err(message)?.order;
+            let known = order.iter().find(|p| p.to_string() == name);
+            Some(known.cloned().ok_or_else(|| {
+                let names: Vec<_> = order.iter().map(ToString::to_string).collect();
+                format!(
+                    "Unknown agent. Leave it out or use one of: {}",
+                    names.join(", ")
+                )
+            })?)
+        }
+    };
+    let waiting = store.list_subtasks(scope.task).map_err(message)?;
+    let waiting = waiting.iter().filter(|t| t.status == TaskStatus::Draft);
+    if waiting.count() >= MAX_SUBTASKS {
+        return Err(format!(
+            "{MAX_SUBTASKS} proposals already wait for the user. End your turn now"
+        ));
+    }
+    store
+        .add_task(NewTask {
+            project_id: scope.project,
+            parent_id: Some(scope.task),
+            kind: TaskKind::Single,
+            title,
+            prompt,
+            provider,
+            isolation: Isolation::Worktree,
+        })
+        .map_err(message)?;
+    Ok(
+        "Proposed. When you have proposed everything, end your turn: the user decides, and you \
+        get a message with the results."
+            .into(),
+    )
+}
+
+fn subtasks(store: &Store, scope: &Scope) -> Result<String, String> {
+    let tasks = store.list_subtasks(scope.task).map_err(message)?;
+    if tasks.is_empty() {
+        return Ok("No subtasks yet.".into());
+    }
+    let lines = tasks.iter().map(|t| {
+        let status = match t.status {
+            TaskStatus::Draft => "waits for the user's decision",
+            TaskStatus::Running => "at work",
+            TaskStatus::AwaitingReview => "stopped, not combined yet",
+            TaskStatus::Done => "combined with your files",
+            TaskStatus::Failed => "failed",
+            TaskStatus::Cancelled => "discarded by the user",
+        };
+        format!("- {}: {status}", t.title)
+    });
+    Ok(lines.collect::<Vec<_>>().join("\n"))
 }
 
 fn outcome(result: Result<String, String>) -> Value {
@@ -137,6 +238,44 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn only_a_lead_proposes_and_nothing_starts() {
+        let store = Store::open_in_memory().unwrap();
+        let project = store.add_project("p", Path::new("/tmp/p")).unwrap().id;
+        let task = store
+            .create_task(project, "t", "", None, Isolation::Worktree)
+            .unwrap()
+            .id;
+        let mut scope = Scope {
+            project,
+            task,
+            provider: ProviderId::Kimi,
+            preset: Preset::Ask,
+            lead: false,
+        };
+        let propose = |scope: &Scope, agent: &str| {
+            let args = json!({"title": "Part", "prompt": "Do it", "agent": agent});
+            let msg = json!({"id": 1, "method": "tools/call",
+                "params": {"name": "subtask_propose", "arguments": args}});
+            let r = handle(&store, scope, &msg).unwrap();
+            r["result"]["isError"] == false
+        };
+        assert!(!propose(&scope, ""));
+        scope.lead = true;
+        assert!(!propose(&scope, "openai_compat:costly"));
+        assert!(propose(&scope, "kimi"));
+        for _ in 1..MAX_SUBTASKS {
+            assert!(propose(&scope, ""));
+        }
+        assert!(!propose(&scope, ""));
+        let subtasks = store.list_subtasks(task).unwrap();
+        assert_eq!(subtasks.len(), MAX_SUBTASKS);
+        assert_eq!(subtasks[0].provider, Some(ProviderId::Kimi));
+        assert!(subtasks.iter().all(|t| t.status == TaskStatus::Draft));
+        store.delete_unstarted_task(subtasks[0].id).unwrap();
+        assert!(propose(&scope, ""));
+    }
+
+    #[test]
     fn speaks_mcp() {
         let store = Store::open_in_memory().unwrap();
         let project = store.add_project("p", Path::new("/tmp/p")).unwrap().id;
@@ -149,6 +288,7 @@ mod tests {
             task,
             provider: ProviderId::Kimi,
             preset: Preset::Ask,
+            lead: false,
         };
         let ask = |method: &str, params: Value| {
             let msg = json!({"jsonrpc": "2.0", "id": "a", "method": method, "params": params});

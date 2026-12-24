@@ -114,10 +114,13 @@ pub fn stop_session(state: State<'_, AppState>, session_id: SessionId) -> CmdRes
     Ok(state.manager.stop(session_id)?)
 }
 
-/// Ends every running agent of a task and waits until their processes are gone.
+/// Ends every running agent of a task and its subtasks, and waits until their processes are gone.
 #[tauri::command]
 pub async fn end_task_sessions(state: State<'_, AppState>, task_id: TaskId) -> CmdResult<()> {
-    let sessions = state.store().list_sessions(task_id)?;
+    let mut sessions = state.store().list_sessions(task_id)?;
+    for t in state.store().list_subtasks(task_id)? {
+        sessions.extend(state.store().list_sessions(t.id)?);
+    }
     let ids: Vec<SessionId> = sessions.into_iter().map(|s| s.id).collect();
     if state.manager.stop_and_wait(&ids, END_TIMEOUT).await {
         Ok(())
